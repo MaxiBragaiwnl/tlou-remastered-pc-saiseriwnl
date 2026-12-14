@@ -28,9 +28,11 @@ jobs:
       TAG: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
       ASSET: dist/TLOU-Remastered-windows.zip
     steps:
-      - name: Enable long paths for Git on Windows
+      - name: Enable long paths and LF checkouts for Git on Windows
         shell: bash
-        run: git config --system core.longpaths true || true
+        run: |
+          git config --system core.longpaths true || true
+          git config --system core.autocrlf false || git config --global core.autocrlf false || true
 
       - name: Check out source
         uses: actions/checkout@v4
@@ -44,9 +46,11 @@ jobs:
         run: |
           set -euo pipefail
           git config --local core.longpaths true
-          git -c core.longpaths=true submodule sync --recursive
-          git -c core.longpaths=true submodule update --init --recursive --depth 1
+          git config --local core.autocrlf false
+          git -c core.longpaths=true -c core.autocrlf=false submodule sync --recursive
+          git -c core.longpaths=true -c core.autocrlf=false submodule update --init --recursive --depth 1
           git -C gow3_pc/gpu/third_party/fsr-vulkan config --local core.longpaths true
+          git -C gow3_pc/gpu/third_party/fsr-vulkan config --local core.autocrlf false
 
       - name: Set up Windows CPython + Pillow + iced-x86
         uses: actions/setup-python@v5

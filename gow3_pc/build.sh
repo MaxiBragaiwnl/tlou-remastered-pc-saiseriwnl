@@ -17,7 +17,7 @@ MINGW*|MSYS*)
     fi
     for patch in gpu/patches/fsr-vulkan/*.patch; do
         if ! git -C gpu/third_party/fsr-vulkan apply --reverse --check "$PWD/$patch" 2>/dev/null; then
-            git -C gpu/third_party/fsr-vulkan apply "$PWD/$patch"
+            git -C gpu/third_party/fsr-vulkan apply --ignore-whitespace "$PWD/$patch"
         fi
     done
     # pgo/tlou.profdata (trained in the heavy area, git-ignored): 39.6 -> 43.5 FPS there. GOW3_PGO=off
