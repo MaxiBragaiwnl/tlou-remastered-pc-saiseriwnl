@@ -32,7 +32,9 @@ void runtime_exec_watch_retarget(uint64_t) { std::abort(); }
 int runtime_gamesettings_active(void) { return 0; }
 void runtime_pad_effective_maps(const char*, const char*, const char*, char*, char*, char*,
                                 size_t) { std::abort(); }
+#ifndef _WIN32
 char __ImageBase;
+#endif
 void runtime_exec_watch_set_reads(const uint64_t*, int) {}
 void** runtime_thread_fiber_slot(void) { return nullptr; }
 volatile unsigned long long runtime_video_frame_lo = 0, runtime_video_frame_hi = 0;

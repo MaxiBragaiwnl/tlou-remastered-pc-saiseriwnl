@@ -523,8 +523,7 @@ set_source_files_properties(tools/shader_precompile.cpp PROPERTIES
 target_link_libraries(gow3-shader-precompile PRIVATE gow3gpu)
 if (WIN32)
     target_sources(gow3-shader-precompile PRIVATE ../src/compat_win.c)
-    target_compile_definitions(gow3-shader-precompile PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN sigjmp_buf=gow3_jmp_buf)
-    target_compile_options(gow3-shader-precompile PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/../src/compat_win.h)
+    target_compile_definitions(gow3-shader-precompile PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(gow3-shader-precompile PRIVATE atrac9 onecore bcrypt ws2_32 -pthread)
 else()
     set_target_properties(gow3-shader-precompile PROPERTIES
