@@ -83,21 +83,26 @@ def extract_gcn_records(
     pkg_paths: list[Path],
     all_psarcs: bool = False,
     needed_hashes: set[int] | None = None,
+    include_fast_all: bool = True,
+    progress_cb=None,
 ) -> list[tuple[int, int, bool, bytes]]:
     """Extract unique GCN shader bytecode slices from PSARC archives."""
     fast_names = {"patch.psarc", "bin.psarc"}
-    ordered_pkgs = [p for p in pkg_paths if p.name.lower() in fast_names]
-    if all_psarcs or needed_hashes:
-        ordered_pkgs += [p for p in pkg_paths if p.name.lower() not in fast_names]
+    fast_pkgs = [p for p in pkg_paths if p.name.lower() in fast_names]
+    extra_pkgs = [p for p in pkg_paths if p.name.lower() not in fast_names] if (all_psarcs or needed_hashes) else []
+    ordered_pkgs = fast_pkgs + extra_pkgs
 
     unique: dict[tuple[int, int], tuple[int, int, bool, bytes]] = {}
     seen_standalone: set[str] = set()
     remaining_needed = set(needed_hashes) if needed_hashes else set()
+    total_pkgs = len(ordered_pkgs)
 
-    for pkg in ordered_pkgs:
+    for idx, pkg in enumerate(ordered_pkgs):
         is_extra = pkg.name.lower() not in fast_names
         if is_extra and not all_psarcs and not remaining_needed:
             break
+        if progress_cb is not None:
+            progress_cb(idx, total_pkgs)
         for entry_name, read_fn in psarc_entries(pkg):
             lower = entry_name.lower()
             if not lower.endswith(SHADER_ENTRY_EXTS):
@@ -111,13 +116,17 @@ def extract_gcn_records(
             data = read_fn()
             recs, _ = iter_orb_shaders(data, pkg.name, entry_name)
             for rec in recs:
-                key = (rec.shader_hash, rec.stage_id)
-                if key not in unique:
-                    code = data[rec.code_offset : rec.code_offset + rec.code_length]
-                    unique[key] = (rec.shader_hash, rec.stage_id, rec.is_srt, code)
+                want = all_psarcs or (not is_extra and include_fast_all) or (rec.shader_hash in remaining_needed)
+                if want:
+                    key = (rec.shader_hash, rec.stage_id)
+                    if key not in unique:
+                        code = data[rec.code_offset : rec.code_offset + rec.code_length]
+                        unique[key] = (rec.shader_hash, rec.stage_id, rec.is_srt, code)
                 remaining_needed.discard(rec.shader_hash)
             if is_extra and not all_psarcs and not remaining_needed:
                 break
+    if progress_cb is not None and total_pkgs > 0:
+        progress_cb(total_pkgs, total_pkgs)
     return sorted(unique.values(), key=lambda x: (x[1], x[0]))
 
 
@@ -172,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--all-psarcs", action="store_true", help="Export all .pak shaders too")
     parser.add_argument("--no-pack", action="store_true")
     parser.add_argument("--no-vk-module", action="store_true")
+    parser.add_argument("--no-vk-pipelines", action="store_true")
+    parser.add_argument("--progress", action="store_true", help="Stream live PROGRESS lines")
     parser.add_argument("--spirv-out", type=Path)
     parser.add_argument("--spirv-val", action="store_true", help="Validate emitted .spv via spirv-val")
     parser.add_argument("--resolution", help="GOW3_GAME_RESOLUTION override (e.g. 1280x720)")
@@ -183,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(**__import__("os").environ)
     gow3_data.apply_intel_linux_defaults(env)
     env.setdefault("GOW3_DIRECT_MEMORY_ACCESS", "1")
+    env.setdefault("GOW3_GPU_LOG", "off")
     env.setdefault("GOW3_PIPELINE_CACHE", "1")
     env.setdefault("GOW3_PIPELINE_BINARIES", "1")
     env.setdefault("MESA_DISK_CACHE_SINGLE_FILE", "1")
@@ -202,13 +214,20 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="tlou-precompile-") as tmp:
         tmp_dir = Path(tmp)
         gcn_batch = tmp_dir / "gcn-batch.bin"
-        need_gcn = args.compile_gcn or args.migrate_profile or args.retranslate_stale or args.all_psarcs
+        needed = None
+        if not args.all_psarcs and (args.migrate_profile or args.retranslate_stale):
+            needed = collect_cached_shader_hashes(args.cache_dir)
+        need_gcn = args.compile_gcn or args.all_psarcs or bool(needed)
         if need_gcn and args.game.is_dir():
             pkgs = packages(args.game)
-            needed = None
-            if not args.all_psarcs and (args.migrate_profile or args.retranslate_stale):
-                needed = collect_cached_shader_hashes(args.cache_dir)
-            records = extract_gcn_records(pkgs, all_psarcs=args.all_psarcs, needed_hashes=needed)
+            scan_cb = (lambda done, total: print(f"PROGRESS scan {done} {total}", flush=True)) if args.progress else None
+            records = extract_gcn_records(
+                pkgs,
+                all_psarcs=args.all_psarcs,
+                needed_hashes=needed,
+                include_fast_all=bool(args.compile_gcn or args.all_psarcs),
+                progress_cb=scan_cb,
+            )
             written = write_gcn_batch(records, gcn_batch)
             print(f"Exported {written} unique GCN shader(s) to {gcn_batch}", flush=True)
         else:
@@ -225,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.append("--compile-gcn")
             if args.no_vk_module:
                 cmd.append("--no-vk-module")
+            if args.no_vk_pipelines:
+                cmd.append("--no-vk-pipelines")
         if spirv_out:
             cmd += ["--spirv-out", str(spirv_out)]
         if args.warm_cache:
@@ -235,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.append("--retranslate-stale")
         if args.no_pack:
             cmd.append("--no-pack")
+        if args.progress:
+            cmd.append("--progress")
         if args.threads > 0:
             cmd += ["--threads", str(args.threads)]
         if args.json:

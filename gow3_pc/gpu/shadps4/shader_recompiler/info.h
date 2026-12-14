@@ -233,6 +233,9 @@ struct Info : InfoPersistent {
 
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
+        if (offline_flatbuf) {
+            return T{};
+        }
         T data;
         const auto ud = UserData();
         const u32* base = ud.data();

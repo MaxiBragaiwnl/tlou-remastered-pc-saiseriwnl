@@ -172,12 +172,48 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             game.mkdir()
             (game / "eboot.bin").write_bytes(b"ELF")
             cmd = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=game, resolution="1280x720")
+            self.assertIn("--compile-gcn", cmd)
             self.assertIn("--warm-cache", cmd)
             self.assertIn("--migrate-profile", cmd)
+            self.assertIn("--retranslate-stale", cmd)
+            self.assertIn("--progress", cmd)
             self.assertIn("1280x720", cmd)
             self.assertIn(str(game), cmd)
             no_game = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=tmp_path / "missing")
             self.assertNotIn("--game", no_game)
+            self.assertEqual(self.launcher._parse_precompile_progress("PROGRESS gcn 40 2304"), ("gcn", 40, 2304))
+            self.assertIsNone(self.launcher._parse_precompile_progress("other output"))
+
+    def test_run_precompile_cache_streams_progress_and_counts(self):
+        events = []
+
+        def fake_popen(cmd, **_kw):
+            json_out = Path(cmd[cmd.index("--json") + 1])
+            json_out.write_text(
+                '{"elapsed_s": 2.5, "gcn": {"total": 2304, "compiled": 1908, "vk_pipelines_ok": 1903}, '
+                '"warm": {"pipelines_warmed": 12, "pipelines_total": 15, "shaders_packed": 8, "binaries_packed": 4}}',
+                encoding="utf-8",
+            )
+            return types.SimpleNamespace(
+                stdout=iter(["PROGRESS scan 1 2\n", "PROGRESS gcn 100 2304\n", "PROGRESS pipelines 12 15\n"]),
+                wait=lambda: 0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game = tmp_path / "game"
+            game.mkdir()
+            (game / "eboot.bin").write_bytes(b"ELF")
+            with mock.patch.object(self.launcher.subprocess, "Popen", side_effect=fake_popen):
+                ok, info = self.launcher.run_precompile_cache(
+                    tmp_path / "cache", game_dir=game, progress_cb=lambda p, d, t: events.append((p, d, t))
+                )
+        self.assertTrue(ok)
+        self.assertEqual(events, [("scan", 1, 2), ("gcn", 100, 2304), ("pipelines", 12, 15)])
+        self.assertEqual(info["pipelines"], 1915)
+        self.assertEqual(info["pipelines_total"], 2319)
+        self.assertEqual(info["packed"], 12)
+        self.assertAlmostEqual(info["secs"], 2.5)
 
     def test_game_env_applies_intel_defaults_and_respects_override(self):
         switches = {
@@ -244,7 +280,9 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
 
     def test_bundled_fira_sans_ui_scale_and_fork_i18n(self):
         for lang in ("es", "en", "pt"):
-            for key in ("nav_options", "card_ui_options", "card_updates", "card_monitoring", "card_overview_game", "update_prompt_msg"):
+            for key in ("nav_options", "card_ui_options", "card_updates", "card_monitoring", "card_overview_game", "update_prompt_msg",
+                        "precompile_phase_scan", "precompile_phase_gcn", "precompile_phase_retranslate",
+                        "precompile_phase_pipelines", "precompile_done_counts", "precompile_empty_game"):
                 self.assertIn(key, self.launcher.FORK_I18N[lang], msg=f"Missing {key} for {lang}")
         self.assertTrue((self.launcher.FONTS_DIR / "FiraSans-Regular.ttf").is_file())
         engine = self.launcher.FontEngine(scale=1.25)

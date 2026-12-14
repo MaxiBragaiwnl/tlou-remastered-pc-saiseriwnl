@@ -154,6 +154,19 @@ struct BufferResource {
             buffer.base_address += info.ProgramBase();
         }
         if (!buffer.Valid() || IsGarbageEffectBuffer(info.pgm_hash, buffer)) {
+            if (info.offline_flatbuf) {
+                AmdGpu::Buffer fb{};
+                fb.base_address = 0x10000;
+                fb.stride = 16;
+                fb.num_records = 1;
+                fb.data_format = u32(AmdGpu::DataFormat::Format8_8_8_8);
+                fb.num_format = u32(AmdGpu::NumberFormat::Unorm);
+                fb.dst_sel_x = u32(AmdGpu::CompSwizzle::Red);
+                fb.dst_sel_y = u32(AmdGpu::CompSwizzle::Green);
+                fb.dst_sel_z = u32(AmdGpu::CompSwizzle::Blue);
+                fb.dst_sel_w = u32(AmdGpu::CompSwizzle::Alpha);
+                return fb;
+            }
             return AmdGpu::Buffer::Null();
         }
         return buffer;
@@ -198,6 +211,9 @@ struct ImageResource {
             reserved_swizzle(image.dst_sel_x) || reserved_swizzle(image.dst_sel_y) ||
             reserved_swizzle(image.dst_sel_z) || reserved_swizzle(image.dst_sel_w)) {
             image = AmdGpu::Image::Null(is_depth);
+            if (info.offline_flatbuf && is_array) {
+                image.type = u64(AmdGpu::ImageType::Color2DArray);
+            }
         } else if (is_depth) {
             const auto data_fmt = image.GetDataFmt();
             if (data_fmt != AmdGpu::DataFormat::Format16 &&

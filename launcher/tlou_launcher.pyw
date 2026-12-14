@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import random
 import shutil
 import struct
@@ -3029,8 +3030,8 @@ def game_env(switches, base=None, overrides=None, folders=None):
 CACHE_SERIAL = "CUSA00552"
 
 
-def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=None):
-    """Build the command invoking tools/precompile_shaders.py to warm and pack the shader cache."""
+def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=None, progress=True):
+    """Build the command invoking tools/precompile_shaders.py to compile, warm, and pack the shader cache."""
     cmd = [
         sys.executable,
         str(ROOT / "tools" / "precompile_shaders.py"),
@@ -3038,9 +3039,13 @@ def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=No
         str(Path(cache_dir) / CACHE_SERIAL),
         "--serial",
         CACHE_SERIAL,
+        "--compile-gcn",
         "--warm-cache",
         "--migrate-profile",
+        "--retranslate-stale",
     ]
+    if progress:
+        cmd.append("--progress")
     resolved_game = resolve_game_folder(game_dir) if game_dir else None
     if resolved_game is not None:
         cmd += ["--game", str(resolved_game)]
@@ -3051,8 +3056,21 @@ def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=No
     return cmd
 
 
-def run_precompile_cache(cache_dir, game_dir=None, resolution=None):
-    """Run offline cache warming/migration and return (ok, stats_or_error)."""
+def _parse_precompile_progress(line):
+    """Parse 'PROGRESS <phase> <done> <total>' line if present."""
+    if not line.startswith("PROGRESS "):
+        return None
+    parts = line.split()
+    if len(parts) < 4:
+        return None
+    try:
+        return parts[1], int(parts[2]), int(parts[3])
+    except ValueError:
+        return None
+
+
+def run_precompile_cache(cache_dir, game_dir=None, resolution=None, progress_cb=None):
+    """Run offline shader/pipeline precompilation and return (ok, stats_or_error)."""
     script = ROOT / "tools" / "precompile_shaders.py"
     if not script.is_file():
         return False, {"error": f"Missing {script}"}
@@ -3060,18 +3078,55 @@ def run_precompile_cache(cache_dir, game_dir=None, resolution=None):
     if gow3_data is not None:
         gow3_data.apply_intel_linux_defaults(env)
     env.setdefault("GOW3_DIRECT_MEMORY_ACCESS", "1")
+    env.setdefault("GOW3_GPU_LOG", "off")
+    env["PYTHONUNBUFFERED"] = "1"
     with tempfile.TemporaryDirectory(prefix="tlou-ui-precompile-") as tmp:
         report = Path(tmp) / "warm.json"
         cmd = precompile_cache_cmd(cache_dir, game_dir=game_dir, resolution=resolution, json_path=report)
-        proc = subprocess.run(cmd, env=env, cwd=str(ROOT), capture_output=True, text=True)
-        if proc.returncode != 0 or not report.is_file():
-            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        kwargs = {
+            "env": env,
+            "cwd": str(ROOT),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(cmd, **kwargs)
+        tail = []
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            parsed = _parse_precompile_progress(line)
+            if parsed is not None:
+                if progress_cb is not None:
+                    progress_cb(*parsed)
+            elif line:
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+        rc = proc.wait()
+        if rc != 0 or not report.is_file():
+            err = "\n".join(tail).strip() or f"exit {rc}"
             return False, {"error": err}
         data = json.loads(report.read_text(encoding="utf-8"))
+        gcn = data.get("gcn", {})
         warm = data.get("warm", {})
+        gcn_ok = int(gcn.get("vk_pipelines_ok", 0)) or int(gcn.get("compiled", 0))
+        gcn_total = int(gcn.get("total", 0))
+        warm_ok = int(warm.get("pipelines_warmed", 0))
+        warm_total = int(warm.get("pipelines_total", 0))
+        packed = int(warm.get("shaders_packed", 0)) + int(warm.get("binaries_packed", 0))
         return True, {
-            "pipelines": int(warm.get("pipelines_warmed", 0)),
-            "packed": int(warm.get("shaders_packed", 0)) + int(warm.get("binaries_packed", 0)),
+            "pipelines": gcn_ok + warm_ok,
+            "pipelines_total": gcn_total + warm_total,
+            "gcn_compiled": int(gcn.get("compiled", 0)),
+            "gcn_ok": gcn_ok,
+            "gcn_total": gcn_total,
+            "warm_ok": warm_ok,
+            "warm_total": warm_total,
+            "packed": packed,
             "secs": float(data.get("elapsed_s", 0.0)),
         }
 
@@ -3143,7 +3198,7 @@ def game_running():
             return False
         return "gow3-probe" in out
     try:
-        return subprocess.run(["pgrep", "-f", "gow3-probe"], capture_output=True).returncode == 0
+        return subprocess.run(["pgrep", "-x", "gow3-probe"], capture_output=True).returncode == 0
     except OSError:
         return False
 
@@ -3817,6 +3872,12 @@ FORK_I18N = {
         "update_ready_fmt": "¡Nueva versión v{} disponible ({} MB)!",
         "update_check_err": "No se pudo consultar GitHub ({})",
         "update_prompt_msg": "¡Hay una nueva actualización del launcher disponible en GitHub!\n\nVersión instalada: v{}\nNueva versión: v{} ({} MB)\n\n{}\n¿Quieres descargarla e instalarla ahora?",
+        "precompile_phase_scan": "Analizando archivos del juego: {done} / {total} ({pct}%)",
+        "precompile_phase_gcn": "Compilando shaders y pipelines: {done} / {total} ({pct}%)",
+        "precompile_phase_retranslate": "Actualizando shaders guardados: {done} / {total} ({pct}%)",
+        "precompile_phase_pipelines": "Calentando caché de pipelines: {done} / {total} ({pct}%)",
+        "precompile_done_counts": "Listo: {pipelines} / {pipelines_total} pipelines compilados, {packed} en paquete ({secs:.1f}s).",
+        "precompile_empty_game": "Selecciona la carpeta del juego (con eboot.bin y archivos .psarc) para precompilar shaders.",
     },
     "en": {
         "nav_overview": "Overview",
@@ -3975,6 +4036,12 @@ FORK_I18N = {
         "update_ready_fmt": "New version v{} available ({} MB)!",
         "update_check_err": "Could not reach GitHub ({})",
         "update_prompt_msg": "A new launcher update is available on GitHub!\n\nInstalled version: v{}\nNew version: v{} ({} MB)\n\n{}\nDo you want to download and install it now?",
+        "precompile_phase_scan": "Scanning game packages: {done} / {total} ({pct}%)",
+        "precompile_phase_gcn": "Compiling shaders & pipelines: {done} / {total} ({pct}%)",
+        "precompile_phase_retranslate": "Updating cached shaders: {done} / {total} ({pct}%)",
+        "precompile_phase_pipelines": "Warming pipeline cache: {done} / {total} ({pct}%)",
+        "precompile_done_counts": "Ready: {pipelines} / {pipelines_total} pipelines compiled, {packed} packed ({secs:.1f}s).",
+        "precompile_empty_game": "Select your game folder (with eboot.bin and .psarc archives) first to precompile shaders.",
     },
     "pt": {
         "nav_overview": "Início",
@@ -4133,6 +4200,12 @@ FORK_I18N = {
         "update_ready_fmt": "Nova versão v{} disponível ({} MB)!",
         "update_check_err": "Não foi possível consultar o GitHub ({})",
         "update_prompt_msg": "Uma nova atualização do launcher está disponível no GitHub!\n\nVersão instalada: v{}\nNova versão: v{} ({} MB)\n\n{}\nDeseja baixar e instalar agora?",
+        "precompile_phase_scan": "Analisando arquivos do jogo: {done} / {total} ({pct}%)",
+        "precompile_phase_gcn": "Compilando shaders e pipelines: {done} / {total} ({pct}%)",
+        "precompile_phase_retranslate": "Atualizando shaders em cache: {done} / {total} ({pct}%)",
+        "precompile_phase_pipelines": "Aquecendo cache de pipelines: {done} / {total} ({pct}%)",
+        "precompile_done_counts": "Pronto: {pipelines} / {pipelines_total} pipelines compilados, {packed} em pacote ({secs:.1f}s).",
+        "precompile_empty_game": "Selecione a pasta do jogo (com eboot.bin e arquivos .psarc) para pré-compilar shaders.",
     },
 }
 
@@ -5158,6 +5231,43 @@ class ModernSlider(tk.Frame):
         c.create_oval(kx - r, cy - r, kx + r, cy + r, fill="#f8fafc", outline=ACCENT, width=2)
 
 
+class ModernProgressBar(tk.Frame):
+    """Sleek rounded canvas progress bar matching ModernSlider styling."""
+
+    def __init__(self, parent, engine, bg=CARD_BG, height=10):
+        super().__init__(parent, bg=bg)
+        self.engine = engine
+        self._bg = bg
+        self._fraction = 0.0
+        self._color = ACCENT
+        h = max(8, engine.scaled(height) if engine else height)
+        self.canvas = tk.Canvas(self, height=h, bg=bg, bd=0, highlightthickness=0)
+        self.canvas.pack(fill="x", expand=True)
+        self.canvas.bind("<Configure>", lambda _: self._draw())
+        self.after_idle(self._draw)
+
+    def set_progress(self, fraction, color=ACCENT):
+        self._fraction = max(0.0, min(1.0, float(fraction)))
+        self._color = color
+        self._draw()
+
+    def _draw(self):
+        c = self.canvas
+        if not c.winfo_exists():
+            return
+        w = max(80, c.winfo_width() if c.winfo_width() > 10 else 420)
+        h = max(8, c.winfo_height() if c.winfo_height() > 4 else 10)
+        r = max(3, (h - 2) // 2)
+        c.delete("all")
+        cy = h // 2
+        rounded(c, 1, cy - r, w - 1, cy + r, r, fill="#242c3d", outline="")
+        fill_w = round((w - 2) * self._fraction)
+        if fill_w >= 2 * r:
+            rounded(c, 1, cy - r, 1 + fill_w, cy + r, r, fill=self._color, outline="")
+        elif fill_w > 0:
+            rounded(c, 1, cy - r, 1 + max(2 * r, fill_w), cy + r, r, fill=self._color, outline="")
+
+
 class Launcher(tk.Tk):
     WIDTH, HEIGHT = 1200, 824
 
@@ -5199,6 +5309,9 @@ class Launcher(tk.Tk):
         self._scale_resize_job = None
         self._update_prompted = False
         self._check_updates_busy = False
+        self._precompile_busy = False
+        self._precompile_state = None
+        self._folder_cache_callbacks = []
         self.update_status_text = ""
         self.update_status_color = MUTED
         self.fonts = FontEngine(scale=self.ui_font_scale_val / 100.0)
@@ -5953,71 +6066,172 @@ class Launcher(tk.Tk):
             if lbl is not None and lbl.winfo_exists():
                 lbl.set_text(full_txt, fg=MUTED)
 
+    def _format_precompile_progress(self, phase, done, total):
+        pct = min(100, int(done * 100 / total)) if total > 0 else 0
+        key = f"precompile_phase_{phase}"
+        if key in FORK_I18N.get(self.language, FORK_I18N["en"]) or key in TEXTS.get(self.language, {}):
+            return self.t(key).format(done=done, total=total, pct=pct)
+        if total > 0:
+            return f"{self.t('precompile_working')} {done} / {total} ({pct}%)"
+        return self.t("precompile_working")
+
+    def _format_precompile_done(self, info):
+        if int(info.get("pipelines_total", 0)) > 0 and "precompile_done_counts" in FORK_I18N.get(self.language, {}):
+            return self.t("precompile_done_counts").format(**info)
+        return self.t("precompile_done").format(**info)
+
+    def _apply_precompile_ui(self, text=None, fg=MUTED, fraction=None, bar_color=ACCENT, show_bar=True):
+        self._precompile_state = {
+            "text": text,
+            "fg": fg,
+            "fraction": fraction,
+            "bar_color": bar_color,
+            "show_bar": show_bar,
+        }
+        if not self.winfo_exists():
+            return
+        for attr in ("_overview_cache_status", "_tab_cache_status"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None and lbl.winfo_exists() and text is not None:
+                lbl.set_text(text, fg=fg)
+        for attr in ("_overview_cache_progress", "_tab_cache_progress"):
+            bar = getattr(self, attr, None)
+            if bar is not None and bar.winfo_exists():
+                if show_bar and fraction is not None:
+                    if not bar.winfo_ismapped():
+                        bar.grid()
+                    bar.set_progress(fraction, color=bar_color)
+                else:
+                    bar.grid_remove()
+        alive = []
+        for cb in getattr(self, "_folder_cache_callbacks", []):
+            try:
+                if cb(text=text, fg=fg, fraction=fraction, bar_color=bar_color, show_bar=show_bar):
+                    alive.append(cb)
+            except tk.TclError:
+                pass
+        self._folder_cache_callbacks = alive
+
+    def _start_precompile_job(self, cache_dir, game_dir=None, resolution=None):
+        if game_running():
+            self._apply_precompile_ui(self.t("precompile_running"), fg=ERROR, fraction=None, show_bar=False)
+            return
+        if self._precompile_busy:
+            return
+        cdir = cache_dir or self.folders.get("cache") or str(USER / "cache")
+        gdir = game_dir or self.folders.get("game") or str(GAME)
+        if not cache_stats(cdir)["files"] and resolve_game_folder(gdir) is None:
+            msg = self.t("precompile_empty_game") if "precompile_empty_game" in FORK_I18N.get(self.language, {}) else self.t("precompile_failed")
+            self._apply_precompile_ui(msg, fg=ERROR, fraction=None, show_bar=False)
+            return
+        if resolution is None and hasattr(self, "resolution") and hasattr(self, "resolution_labels"):
+            resolution = self.resolution_labels.get(self.resolution.get(), "1920x1080")
+        self._precompile_busy = True
+        self._apply_precompile_ui(self.t("precompile_working"), fg=ACCENT, fraction=0.02, bar_color=ACCENT, show_bar=True)
+
+        def on_progress(phase, done, total):
+            frac = (done / total) if total > 0 else 0.05
+            if phase == "scan":
+                frac = min(0.15, frac * 0.15)
+            elif phase == "gcn":
+                frac = 0.15 + frac * 0.65
+            elif phase == "retranslate":
+                frac = 0.80 + frac * 0.10
+            elif phase == "pipelines":
+                frac = 0.90 + frac * 0.10
+            msg = self._format_precompile_progress(phase, done, total)
+            q.put(("progress", msg, frac))
+
+        def finish(ok, info):
+            self._precompile_busy = False
+            if not self.winfo_exists():
+                return
+            if ok:
+                self._refresh_all_cache_labels()
+                self._apply_precompile_ui(
+                    self._format_precompile_done(info), fg=OK, fraction=1.0, bar_color=OK, show_bar=True
+                )
+            else:
+                self._apply_precompile_ui(self.t("precompile_failed"), fg=ERROR, fraction=None, show_bar=False)
+
+        q = queue.SimpleQueue()
+        self._precompile_queue = q
+
+        def poll_queue():
+            latest_prog = None
+            finished = None
+            while True:
+                try:
+                    ev = q.get_nowait()
+                except queue.Empty:
+                    break
+                if ev[0] == "progress":
+                    latest_prog = (ev[1], ev[2])
+                elif ev[0] == "done":
+                    finished = (ev[1], ev[2])
+            if latest_prog is not None and finished is None:
+                self._apply_precompile_ui(latest_prog[0], fg=ACCENT, fraction=latest_prog[1], bar_color=ACCENT, show_bar=True)
+            if finished is not None:
+                finish(finished[0], finished[1])
+                return
+            if self._precompile_busy and self.winfo_exists():
+                self.after(40, poll_queue)
+
+        def worker():
+            try:
+                ok, info = run_precompile_cache(cdir, game_dir=gdir, resolution=resolution, progress_cb=on_progress)
+            except Exception as exc:
+                ok, info = False, {"error": str(exc)}
+            q.put(("done", ok, info))
+
+        self.after(40, poll_queue)
+        threading.Thread(target=worker, daemon=True).start()
+
     def _build_cache_controls(self, body, start_row=0, track_attr="_tab_cache_status"):
         """Shared shader cache warmup & maintenance controls (reused cleanly across Overview & Optimizations)."""
         self._row_toggle(body, start_row, self.t("background_shaders"), self.background_shaders, "background_shaders")
         cache_dir = self.folders.get("cache") or str(USER / "cache")
         stats = cache_stats(cache_dir)
-        cache_txt = self.t("cache_dirs_fmt").format(**stats) if stats["files"] else self.t("cache_empty_short")
-        status_lbl = CrispLabel(body, self.fonts, text=cache_txt, bg=CARD_BG, fg=MUTED, size=11, wrap=700)
-        status_lbl.grid(row=start_row + 1, column=0, columnspan=2, sticky="w", pady=(6, 8))
+        state = getattr(self, "_precompile_state", None)
+        cache_txt = (state["text"] if (state and state.get("text"))
+                     else (self.t("cache_dirs_fmt").format(**stats) if stats["files"] else self.t("cache_empty_short")))
+        cache_fg = state["fg"] if (state and state.get("text")) else MUTED
+        status_lbl = CrispLabel(body, self.fonts, text=cache_txt, bg=CARD_BG, fg=cache_fg, size=11, wrap=700)
+        status_lbl.grid(row=start_row + 1, column=0, columnspan=2, sticky="w", pady=(6, 4))
         setattr(self, track_attr, status_lbl)
 
-        c_btns = tk.Frame(body, bg=CARD_BG)
-        c_btns.grid(row=start_row + 2, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        pre_busy = [False]
+        prog_attr = "_overview_cache_progress" if track_attr == "_overview_cache_status" else "_tab_cache_progress"
+        prog_bar = ModernProgressBar(body, self.fonts, bg=CARD_BG, height=10)
+        prog_bar.grid(row=start_row + 2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        setattr(self, prog_attr, prog_bar)
+        if state and state.get("show_bar") and state.get("fraction") is not None:
+            prog_bar.set_progress(state["fraction"], color=state.get("bar_color", ACCENT))
+        else:
+            prog_bar.grid_remove()
 
-        def set_lbl(text, fg=MUTED):
-            for attr in ("_overview_cache_status", "_tab_cache_status"):
-                lbl = getattr(self, attr, None)
-                if lbl is not None and lbl.winfo_exists():
-                    lbl.set_text(text, fg=fg)
+        c_btns = tk.Frame(body, bg=CARD_BG)
+        c_btns.grid(row=start_row + 3, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         def run_inline_precompile():
-            if game_running():
-                set_lbl(self.t("precompile_running"), fg=ERROR)
-                return
-            if pre_busy[0]:
-                return
-            pre_busy[0] = True
-            set_lbl(self.t("precompile_working"), fg=ACCENT)
-            cdir = self.folders.get("cache") or str(USER / "cache")
-            gdir = self.folders.get("game") or str(GAME)
-            res = self.resolution_labels.get(self.resolution.get(), "1920x1080")
-
-            def done(ok, info):
-                pre_busy[0] = False
-                if not self.winfo_exists():
-                    return
-                if ok:
-                    self._refresh_all_cache_labels()
-                    set_lbl(self.t("precompile_done").format(**info), fg=OK)
-                else:
-                    set_lbl(self.t("precompile_failed"), fg=ERROR)
-
-            def worker():
-                try:
-                    ok, info = run_precompile_cache(cdir, game_dir=gdir, resolution=res)
-                except Exception as exc:
-                    ok, info = False, {"error": str(exc)}
-                self.after(0, lambda: done(ok, info))
-
-            threading.Thread(target=worker, daemon=True).start()
+            self._start_precompile_job(
+                self.folders.get("cache") or str(USER / "cache"),
+                game_dir=self.folders.get("game") or str(GAME),
+            )
 
         def run_inline_clear():
             if game_running():
-                set_lbl(self.t("clear_running"), fg=ERROR)
+                self._apply_precompile_ui(self.t("clear_running"), fg=ERROR, fraction=None, show_bar=False)
                 return
             cdir = self.folders.get("cache") or str(USER / "cache")
             entries = cache_entries(cdir)
             if not entries:
-                set_lbl(self.t("clear_empty"), fg=MUTED)
+                self._apply_precompile_ui(self.t("clear_empty"), fg=MUTED, fraction=None, show_bar=False)
                 return
             if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=self):
                 return
             ok = recycle(entries)
             self._refresh_all_cache_labels()
-            set_lbl(self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
+            self._apply_precompile_ui(self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR, fraction=None, show_bar=False)
 
         ModernButton(c_btns, self.fonts, self.t("precompile_cache"), run_inline_precompile,
                      width=230, height=38, bg=ACCENT, fg="#0b0d12", active_fg="#0b0d12",
@@ -7755,41 +7969,30 @@ class Launcher(tk.Tk):
                 error.config(text=self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
             sync_cache_widgets()
 
-        precompiling = [False]
+        if key == "cache":
+            prog_bar = ModernProgressBar(area, self.fonts, bg=bg, height=8)
+            prog_bar.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+            prog_bar.grid_remove()
+
+            def folder_cache_cb(text=None, fg=MUTED, fraction=None, bar_color=ACCENT, show_bar=False):
+                if not window.winfo_exists() or not error.winfo_exists():
+                    return False
+                if text is not None:
+                    error.config(text=text, fg=fg)
+                if show_bar and fraction is not None:
+                    prog_bar.grid()
+                    prog_bar.set_progress(fraction, color=bar_color)
+                else:
+                    prog_bar.grid_remove()
+                return True
+
+            self._folder_cache_callbacks.append(folder_cache_cb)
 
         def precompile():
-            if game_running():
-                error.config(text=self.t("precompile_running"), fg=ERROR)
-                return
-            if precompiling[0]:
-                return
-            precompiling[0] = True
-            error.config(text=self.t("precompile_working"), fg=MUTED)
-            cache_dir = shown.get()
-            game_dir = self.folders.get("game") or str(GAME)
-            if hasattr(self, "resolution") and hasattr(self, "resolution_labels"):
-                resolution = self.resolution_labels.get(self.resolution.get())
-            else:
-                resolution = None
-
-            def finish(ok, info):
-                precompiling[0] = False
-                if not window.winfo_exists() or not error.winfo_exists():
-                    return
-                if ok:
-                    error.config(text=self.t("precompile_done").format(**info), fg=OK)
-                    sync_cache_widgets()
-                else:
-                    error.config(text=self.t("precompile_failed"), fg=ERROR)
-
-            def worker():
-                try:
-                    ok, info = run_precompile_cache(cache_dir, game_dir=game_dir, resolution=resolution)
-                except Exception as exc:
-                    ok, info = False, {"error": str(exc)}
-                self.after(0, lambda: finish(ok, info))
-
-            threading.Thread(target=worker, daemon=True).start()
+            self._start_precompile_job(
+                shown.get(),
+                game_dir=self.folders.get("game") or str(GAME),
+            )
 
         buttons = [
             (self.t("browse"), browse),

@@ -95,6 +95,46 @@ class PrecompileShadersTest(unittest.TestCase):
             self.assertEqual(data["shaders_packed"], 3)
             self.assertEqual(data["binaries_packed"], 1)
 
+    def test_extract_gcn_records_filters_extra_psarcs_and_reports_progress(self):
+        import precompile_shaders as precompile
+        from unittest import mock
+
+        Rec = type("Rec", (), {})
+        def make_rec(h, stage=0):
+            r = Rec()
+            r.shader_hash = h
+            r.stage_id = stage
+            r.is_srt = False
+            r.code_offset = 0
+            r.code_length = 4
+            return r
+
+        patch_pkg = Path("/fake/patch.psarc")
+        extra_pkg = Path("/fake/chapter1.pak")
+        fake_entries = {
+            patch_pkg: [("core.pxo", lambda: b"AAAA")],
+            extra_pkg: [("lvl.pak", lambda: b"BBBB")],
+        }
+        fake_recs = {
+            b"AAAA": ([make_rec(0x1111), make_rec(0x2222)], None),
+            b"BBBB": ([make_rec(0x3333), make_rec(0x9999)], None),
+        }
+        seen_progress = []
+        with mock.patch.object(precompile, "psarc_entries", side_effect=lambda p: fake_entries[p]), \
+             mock.patch.object(precompile, "iter_orb_shaders", side_effect=lambda data, *_a: fake_recs[data]):
+            recs = precompile.extract_gcn_records(
+                [patch_pkg, extra_pkg],
+                all_psarcs=False,
+                needed_hashes={0x3333},
+                include_fast_all=True,
+                progress_cb=lambda d, t: seen_progress.append((d, t)),
+            )
+        hashes = {r[0] for r in recs}
+        self.assertEqual(hashes, {0x1111, 0x2222, 0x3333})
+        self.assertNotIn(0x9999, hashes)
+        self.assertEqual(seen_progress[0], (0, 2))
+        self.assertEqual(seen_progress[-1], (2, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

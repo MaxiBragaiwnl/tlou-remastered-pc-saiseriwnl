@@ -10,8 +10,8 @@ static Level threshold() {
     static const Level level = [] {
         const char* v = std::getenv("GOW3_GPU_LOG");
         if (!v) return Level::warn;
-        static const char* names[] = {"trace", "debug", "info", "warning", "error", "critical"};
-        for (int i = 0; i < 6; ++i)
+        static const char* names[] = {"trace", "debug", "info", "warning", "error", "critical", "off"};
+        for (int i = 0; i < 7; ++i)
             if (!std::strcmp(v, names[i])) return Level(i);
         return Level::warn;
     }();

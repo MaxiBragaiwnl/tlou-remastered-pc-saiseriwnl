@@ -17,18 +17,24 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include <bit>
+#include <array>
 #include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/path_util.h"
 #include "common/serdes.h"
 #include "common/scope_exit.h"
+#include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/recompiler.h"
 #include "video_core/blob_pack.h"
+#include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "common/thread.h"
 #include "gow3_overlay.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/render_size_literals.h"
@@ -38,6 +44,8 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_volumetric_light.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
+
+extern thread_local bool gow3_assert_throws;
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
@@ -1694,9 +1702,16 @@ PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWar
         std::vector<std::string> meta_names;
         db.ForEachBlobName(Storage::BlobType::ShaderMeta,
                            [&](const std::string& name) { meta_names.push_back(name); });
+        const u32 total_metas = static_cast<u32>(meta_names.size());
+        if (opt.retranslate_progress && total_metas > 0) {
+            opt.retranslate_progress(0, total_metas);
+        }
         Shader::Pools offline_pools;
         for (const auto& name : meta_names) {
             ++stats.metas_scanned;
+            if (opt.retranslate_progress) {
+                opt.retranslate_progress(static_cast<u32>(stats.metas_scanned), total_metas);
+            }
             std::vector<u8> meta_blob;
             db.Load(Storage::BlobType::ShaderMeta, name, meta_blob);
             if (meta_blob.empty()) {
@@ -1815,9 +1830,12 @@ PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWar
         const u32 default_threads =
             std::clamp(std::max(1u, std::thread::hardware_concurrency()), 1u, 6u);
         u32 loaded = 0, total = 0;
-        WarmUpImpl({}, opt.threads ? opt.threads : default_threads, &loaded, &total);
+        WarmUpImpl(opt.progress, opt.threads ? opt.threads : default_threads, &loaded, &total);
         stats.pipelines_warmed = loaded;
         stats.pipelines_total = total;
+        SyncDriverPipelineCache();
+        stats.driver_cache_bytes = driver_cache_saved_size.load();
+    } else if (!driver_cache_file.empty()) {
         SyncDriverPipelineCache();
         stats.driver_cache_bytes = driver_cache_saved_size.load();
     }
@@ -2436,6 +2454,421 @@ void PipelineCache::Sync() {
     StopWarmUp();
     FinishCompilations();
     Storage::DataBase::Instance().Close();
+}
+
+namespace {
+
+constexpr std::array<u32, 83> kOfflineDummyFragSpv = {
+    0x07230203, 0x00010600, 0x0008000b, 0x0000000c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
+    0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000,
+    0x00040005, 0x00000009, 0x5f74756f, 0x006c6f63, 0x00040047, 0x00000009, 0x0000001e, 0x00000000,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007,
+    0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x0004002b, 0x00000006, 0x0000000a, 0x00000000,
+    0x0007002c, 0x00000007, 0x0000000b, 0x0000000a, 0x0000000a, 0x0000000a, 0x0000000a, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0003003e, 0x00000009,
+    0x0000000b, 0x000100fd, 0x00010038,
+};
+
+bool OfflineContainsFetchJump(std::span<const u32> code) {
+    Shader::Gcn::GcnCodeSlice slice(code.data(), code.data() + code.size());
+    Shader::Gcn::GcnDecodeContext decoder;
+    while (!slice.atEnd()) {
+        const auto inst = decoder.decodeInstruction(slice);
+        if (inst.opcode == Shader::Gcn::Opcode::S_SWAPPC_B64) {
+            return true;
+        }
+        if (inst.opcode == Shader::Gcn::Opcode::S_ENDPGM) {
+            break;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
+    std::span<const OfflineGcnEntry> entries, bool create_vk_module, bool create_vk_pipelines,
+    const std::function<void(u32 done, u32 total)>& progress) {
+    OfflineGcnStats stats{};
+    stats.total = entries.size();
+    const u32 total_u32 = static_cast<u32>(entries.size());
+    if (progress && total_u32 > 0) {
+        progress(0, total_u32);
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const u32 max_push_descriptors = instance.MaxPushDescriptors();
+    const vk::PipelineCache compute_cache = StoredPipelineCache();
+    const vk::PipelineCache graphics_cache = pipeline_cache ? *pipeline_cache : compute_cache;
+
+    vk::UniqueShaderModule dummy_vert;
+    vk::UniqueShaderModule dummy_frag;
+    if (create_vk_pipelines && device) {
+        vk::ShaderModuleCreateInfo vci{
+            .codeSize = sizeof(FS_TRI_VERT),
+            .pCode = FS_TRI_VERT,
+        };
+        if (auto [res, mod] = device.createShaderModuleUnique(vci); res == vk::Result::eSuccess) {
+            dummy_vert = std::move(mod);
+        }
+        vk::ShaderModuleCreateInfo fci{
+            .codeSize = kOfflineDummyFragSpv.size() * sizeof(u32),
+            .pCode = kOfflineDummyFragSpv.data(),
+        };
+        if (auto [res, mod] = device.createShaderModuleUnique(fci); res == vk::Result::eSuccess) {
+            dummy_frag = std::move(mod);
+        }
+    }
+
+    u32 worker_count = 1;
+    if (entries.size() > 1) {
+        const u32 cores = std::max(1u, std::thread::hardware_concurrency());
+        worker_count = std::clamp(cores > 2 ? cores - 2 : cores, 1u, 6u);
+        if (const char* env = std::getenv("GOW3_PRECOMPILE_THREADS"); env && *env) {
+            if (const int forced = std::atoi(env); forced > 0) {
+                worker_count = std::clamp<u32>(static_cast<u32>(forced), 1u, 16u);
+            }
+        }
+        worker_count = std::min<u32>(worker_count, total_u32);
+    }
+
+    std::atomic<std::size_t> next_idx{0};
+    std::atomic<u32> completed{0};
+    std::atomic<u64> compiled_ok{0};
+    std::atomic<u64> spirv_bytes{0};
+    std::atomic<u64> vk_modules_ok{0};
+    std::atomic<u64> vk_modules_failed{0};
+    std::atomic<u64> vk_pipelines_ok{0};
+    std::atomic<u64> vk_pipelines_failed{0};
+    std::atomic<u64> skipped_fetch{0};
+    std::atomic<u64> skipped_gs{0};
+    std::atomic<u64> failed{0};
+    std::mutex progress_mu;
+
+    const vk::ShaderModule dummy_vert_handle = dummy_vert ? *dummy_vert : vk::ShaderModule{};
+    const vk::ShaderModule dummy_frag_handle = dummy_frag ? *dummy_frag : vk::ShaderModule{};
+
+    auto worker = [&] {
+        struct AssertThrowGuard {
+            bool prev;
+            AssertThrowGuard() : prev(::gow3_assert_throws) { ::gow3_assert_throws = true; }
+            ~AssertThrowGuard() { ::gow3_assert_throws = prev; }
+        } assert_guard;
+
+        Shader::Pools offline_pools;
+        while (true) {
+            const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= entries.size()) {
+                break;
+            }
+            const auto& entry = entries[idx];
+            if (entry.hw_stage == Shader::HwStage::Geometry || entry.stage_id == 6 ||
+                entry.code.empty()) {
+                skipped_gs.fetch_add(1, std::memory_order_relaxed);
+            } else if (entry.hw_stage == Shader::HwStage::Vertex &&
+                       OfflineContainsFetchJump(entry.code)) {
+                skipped_fetch.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                std::vector<u32> out_spv;
+                boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
+                u8 mrt_mask = 0;
+                bool ok = false;
+                try {
+                    std::array<u32, Shader::ShaderParams::NumShaderUserData> zero_ud{};
+                    Shader::ShaderParams params{
+                        .user_data = zero_ud,
+                        .code = entry.code,
+                        .hash = entry.hash,
+                    };
+                    Shader::Info info{entry.hw_stage, entry.sw_stage, params};
+                    info.offline_flatbuf = true;
+                    info.flattened_ud_buf.resize(256, 0);
+
+                    Shader::RuntimeInfo rt{};
+                    rt.Initialize(entry.hw_stage, entry.sw_stage);
+                    if (entry.hw_stage == Shader::HwStage::Compute) {
+                        rt.hw.cs.workgroup_size = {64, 1, 1};
+                    } else if (entry.hw_stage == Shader::HwStage::Fragment) {
+                        rt.hw.fs.num_inputs = 32;
+                        rt.hw.fs.en_flags.persp_center_ena = 1;
+                        rt.hw.fs.addr_flags.persp_center_ena = 1;
+                        for (u32 i = 0; i < 32; ++i) {
+                            rt.hw.fs.inputs[i].param_index = static_cast<u8>(i);
+                            rt.hw.fs.inputs[i].is_default = false;
+                            rt.hw.fs.inputs[i].is_flat = false;
+                        }
+                        for (auto& cb : rt.hw.fs.color_buffers) {
+                            cb.data_format = AmdGpu::DataFormat::Format16_16_16_16;
+                            cb.num_format = AmdGpu::NumberFormat::Float;
+                            cb.export_format = AmdGpu::ShaderExportFormat::ABGR_FP16;
+                            cb.swizzle = AmdGpu::IdentityMapping;
+                        }
+                    }
+
+                    offline_pools.ReleaseContents();
+                    const auto ir =
+                        Shader::TranslateProgram(entry.code, offline_pools, info, rt, profile);
+                    if (!info.translation_failed) {
+                        Shader::Backend::Bindings binding{};
+                        out_spv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt, ir, binding);
+                        ok = out_spv.size() >= 5 && out_spv[0] == 0x07230203u;
+                        if (ok && create_vk_pipelines) {
+                            mrt_mask = info.mrt_mask;
+                            const vk::ShaderStageFlags stage_flag =
+                                entry.hw_stage == Shader::HwStage::Compute
+                                    ? vk::ShaderStageFlagBits::eCompute
+                                    : AllGraphicsStageBits;
+                            u32 b_idx = 0;
+                            for (const auto& buffer : info.buffers) {
+                                bindings.push_back({
+                                    .binding = b_idx++,
+                                    .descriptorType = BufferDescriptorType(buffer),
+                                    .descriptorCount = 1,
+                                    .stageFlags = stage_flag,
+                                });
+                            }
+                            for (const auto& image : info.images) {
+                                const u32 count = std::max<u32>(1, image.NumBindings(info));
+                                bindings.push_back({
+                                    .binding = b_idx,
+                                    .descriptorType = image.is_written
+                                                          ? vk::DescriptorType::eStorageImage
+                                                          : vk::DescriptorType::eSampledImage,
+                                    .descriptorCount = count,
+                                    .stageFlags = stage_flag,
+                                });
+                                b_idx += count;
+                            }
+                            for ([[maybe_unused]] const auto& sampler : info.samplers) {
+                                bindings.push_back({
+                                    .binding = b_idx++,
+                                    .descriptorType = vk::DescriptorType::eSampler,
+                                    .descriptorCount = 1,
+                                    .stageFlags = stage_flag,
+                                });
+                            }
+                        }
+                    }
+                } catch (...) {
+                    ok = false;
+                }
+
+                if (!ok) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    compiled_ok.fetch_add(1, std::memory_order_relaxed);
+                    spirv_bytes.fetch_add(out_spv.size() * sizeof(u32), std::memory_order_relaxed);
+
+                    if (!entry.spirv_out.empty()) {
+                        std::error_code ec;
+                        std::filesystem::create_directories(entry.spirv_out.parent_path(), ec);
+                        std::ofstream out(entry.spirv_out, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char*>(out_spv.data()),
+                                  std::streamsize(out_spv.size() * sizeof(u32)));
+                    }
+
+                    if (create_vk_module && device) {
+                        vk::ShaderModuleCreateInfo ci{
+                            .codeSize = out_spv.size() * sizeof(u32),
+                            .pCode = out_spv.data(),
+                        };
+                        auto [res, mod] = device.createShaderModuleUnique(ci);
+                        if (res == vk::Result::eSuccess && mod) {
+                            vk_modules_ok.fetch_add(1, std::memory_order_relaxed);
+                            if (create_vk_pipelines) {
+                                const vk::ShaderStageFlags push_stage =
+                                    entry.hw_stage == Shader::HwStage::Compute
+                                        ? vk::ShaderStageFlagBits::eCompute
+                                        : AllGraphicsStageBits;
+                                const bool use_push_desc = bindings.size() < max_push_descriptors;
+                                const vk::DescriptorSetLayoutCreateInfo dci{
+                                    .flags = use_push_desc
+                                                 ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                                                 : vk::DescriptorSetLayoutCreateFlags{},
+                                    .bindingCount = static_cast<u32>(bindings.size()),
+                                    .pBindings = bindings.data(),
+                                };
+                                auto [d_res, d_layout] = device.createDescriptorSetLayoutUnique(dci);
+                                if (d_res == vk::Result::eSuccess && d_layout) {
+                                    const vk::DescriptorSetLayout set_layout = *d_layout;
+                                    const vk::PushConstantRange pc_range{
+                                        .stageFlags = push_stage,
+                                        .offset = 0,
+                                        .size = sizeof(Shader::PushData),
+                                    };
+                                    const vk::PipelineLayoutCreateInfo lci{
+                                        .setLayoutCount = 1U,
+                                        .pSetLayouts = &set_layout,
+                                        .pushConstantRangeCount = 1U,
+                                        .pPushConstantRanges = &pc_range,
+                                    };
+                                    auto [l_res, p_layout] =
+                                        device.createPipelineLayoutUnique(lci);
+                                    if (l_res == vk::Result::eSuccess && p_layout) {
+                                        if (entry.hw_stage == Shader::HwStage::Compute) {
+                                            const vk::ComputePipelineCreateInfo cpci{
+                                                .stage =
+                                                    {
+                                                        .stage = vk::ShaderStageFlagBits::eCompute,
+                                                        .module = *mod,
+                                                        .pName = "main",
+                                                    },
+                                                .layout = *p_layout,
+                                            };
+                                            auto [p_res, pipe] = device.createComputePipelineUnique(
+                                                compute_cache, cpci);
+                                            if (p_res == vk::Result::eSuccess && pipe) {
+                                                vk_pipelines_ok.fetch_add(1,
+                                                                          std::memory_order_relaxed);
+                                            } else {
+                                                vk_pipelines_failed.fetch_add(
+                                                    1, std::memory_order_relaxed);
+                                            }
+                                        } else if ((entry.hw_stage == Shader::HwStage::Fragment &&
+                                                    dummy_vert_handle) ||
+                                                   (entry.hw_stage == Shader::HwStage::Vertex &&
+                                                    dummy_frag_handle)) {
+                                            const std::array<vk::PipelineShaderStageCreateInfo, 2>
+                                                stages_ci{
+                                                    vk::PipelineShaderStageCreateInfo{
+                                                        .stage = vk::ShaderStageFlagBits::eVertex,
+                                                        .module =
+                                                            entry.hw_stage == Shader::HwStage::Vertex
+                                                                ? *mod
+                                                                : dummy_vert_handle,
+                                                        .pName = "main",
+                                                    },
+                                                    vk::PipelineShaderStageCreateInfo{
+                                                        .stage = vk::ShaderStageFlagBits::eFragment,
+                                                        .module = entry.hw_stage ==
+                                                                          Shader::HwStage::Fragment
+                                                                      ? *mod
+                                                                      : dummy_frag_handle,
+                                                        .pName = "main",
+                                                    },
+                                                };
+                                            const u32 num_col = std::max(
+                                                1u, static_cast<u32>(std::bit_width(mrt_mask)));
+                                            boost::container::small_vector<vk::Format, 8> col_fmts(
+                                                num_col, vk::Format::eR16G16B16A16Sfloat);
+                                            boost::container::small_vector<
+                                                vk::PipelineColorBlendAttachmentState, 8>
+                                                blend_atts(num_col);
+                                            const vk::PipelineRenderingCreateInfo dyn_rend{
+                                                .colorAttachmentCount = num_col,
+                                                .pColorAttachmentFormats = col_fmts.data(),
+                                                .depthAttachmentFormat =
+                                                    vk::Format::eD32SfloatS8Uint,
+                                            };
+                                            const vk::PipelineVertexInputStateCreateInfo vi{};
+                                            const vk::PipelineInputAssemblyStateCreateInfo ia{
+                                                .topology = vk::PrimitiveTopology::eTriangleList,
+                                            };
+                                            const vk::PipelineViewportStateCreateInfo vp{
+                                                .viewportCount = 1,
+                                                .scissorCount = 1,
+                                            };
+                                            const vk::PipelineRasterizationStateCreateInfo rs{
+                                                .cullMode = vk::CullModeFlagBits::eNone,
+                                                .lineWidth = 1.0f,
+                                            };
+                                            const vk::PipelineMultisampleStateCreateInfo ms{
+                                                .rasterizationSamples = vk::SampleCountFlagBits::e1,
+                                            };
+                                            const vk::PipelineDepthStencilStateCreateInfo ds{};
+                                            const vk::PipelineColorBlendStateCreateInfo cb{
+                                                .attachmentCount = num_col,
+                                                .pAttachments = blend_atts.data(),
+                                            };
+                                            const std::array dyn_states{
+                                                vk::DynamicState::eViewport,
+                                                vk::DynamicState::eScissor,
+                                            };
+                                            const vk::PipelineDynamicStateCreateInfo dyn{
+                                                .dynamicStateCount =
+                                                    static_cast<u32>(dyn_states.size()),
+                                                .pDynamicStates = dyn_states.data(),
+                                            };
+                                            const vk::GraphicsPipelineCreateInfo gpci{
+                                                .pNext = &dyn_rend,
+                                                .stageCount = static_cast<u32>(stages_ci.size()),
+                                                .pStages = stages_ci.data(),
+                                                .pVertexInputState = &vi,
+                                                .pInputAssemblyState = &ia,
+                                                .pViewportState = &vp,
+                                                .pRasterizationState = &rs,
+                                                .pMultisampleState = &ms,
+                                                .pDepthStencilState = &ds,
+                                                .pColorBlendState = &cb,
+                                                .pDynamicState = &dyn,
+                                                .layout = *p_layout,
+                                            };
+                                            auto [p_res, pipe] =
+                                                device.createGraphicsPipelineUnique(graphics_cache,
+                                                                                    gpci);
+                                            if (p_res == vk::Result::eSuccess && pipe) {
+                                                vk_pipelines_ok.fetch_add(1,
+                                                                          std::memory_order_relaxed);
+                                            } else {
+                                                vk_pipelines_failed.fetch_add(
+                                                    1, std::memory_order_relaxed);
+                                            }
+                                        }
+                                    } else {
+                                        vk_pipelines_failed.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                } else {
+                                    vk_pipelines_failed.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                        } else {
+                            vk_modules_failed.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+
+            if (progress) {
+                const u32 done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (done == total_u32 || (done % 10) == 0) {
+                    std::scoped_lock lock{progress_mu};
+                    progress(done, total_u32);
+                }
+            }
+        }
+    };
+
+    if (worker_count <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(worker_count);
+        for (u32 w = 0; w < worker_count; ++w) {
+            threads.emplace_back(worker);
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+    }
+
+    stats.compiled_ok = compiled_ok.load();
+    stats.spirv_bytes = spirv_bytes.load();
+    stats.vk_modules_ok = vk_modules_ok.load();
+    stats.vk_modules_failed = vk_modules_failed.load();
+    stats.vk_pipelines_ok = vk_pipelines_ok.load();
+    stats.vk_pipelines_failed = vk_pipelines_failed.load();
+    stats.skipped_fetch = skipped_fetch.load();
+    stats.skipped_gs = skipped_gs.load();
+    stats.failed = failed.load();
+
+    if (create_vk_pipelines && !driver_cache_file.empty()) {
+        SyncDriverPipelineCache();
+        stats.driver_cache_bytes = driver_cache_saved_size.load();
+    }
+    return stats;
 }
 
 } // namespace Vulkan

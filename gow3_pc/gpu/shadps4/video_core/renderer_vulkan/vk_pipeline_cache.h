@@ -158,6 +158,8 @@ public:
         bool pack_blobs = true;
         bool warm_pipelines = true;
         u32 threads = 0; ///< 0: automatic worker count
+        std::function<void(u32 done, u32 total)> retranslate_progress;
+        std::function<void(u32 done, u32 total)> progress;
     };
     struct OfflineWarmStats {
         size_t metas_scanned = 0;
@@ -171,11 +173,39 @@ public:
         u64 driver_cache_bytes = 0;
         bool profile_updated = false;
     };
+    struct OfflineGcnEntry {
+        u64 hash{};
+        u8 stage_id{};
+        Shader::HwStage hw_stage{};
+        Shader::SwStage sw_stage{};
+        bool is_srt{};
+        std::span<const u32> code;
+        std::filesystem::path spirv_out;
+    };
+    struct OfflineGcnStats {
+        size_t total = 0;
+        size_t skipped_gs = 0;
+        size_t skipped_fetch = 0;
+        size_t compiled_ok = 0;
+        size_t failed = 0;
+        size_t vk_modules_ok = 0;
+        size_t vk_modules_failed = 0;
+        size_t vk_pipelines_ok = 0;
+        size_t vk_pipelines_failed = 0;
+        u64 spirv_bytes = 0;
+        u64 driver_cache_bytes = 0;
+    };
 
     /// Offline cache warmer/migrator: optionally re-translates cached shaders for the active GPU
     /// profile/render size, compiles all PipelineKey PSOs into VkPipelineCache / pipeline-binaries,
     /// flushes disk stores, and builds sequential BlobPacks (`shaders.pack` / `binaries.pack`).
     OfflineWarmStats WarmCacheOffline(const OfflineWarmOptions& options);
+
+    /// Translates and warms standalone/SRT GCN shaders extracted from game PSARCs into
+    /// VkPipelineCache / GPU driver disk cache with per-item progress callbacks.
+    OfflineGcnStats CompileGcnCorpusOffline(
+        std::span<const OfflineGcnEntry> entries, bool create_vk_module, bool create_vk_pipelines,
+        const std::function<void(u32 done, u32 total)>& progress = {});
 
     /// Initializes libgow3gpu's ElfInfo serial and CacheDir out-of-line for headless CLI tools.
     static void ConfigureHeadlessCache(const std::filesystem::path& cache_root,
