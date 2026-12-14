@@ -196,6 +196,20 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             overridden = self.launcher.game_env(switches, base={}, overrides={"GOW3_SUBGROUP_PIN": "1"})
             self.assertEqual(overridden["GOW3_SUBGROUP_PIN"], "1")
 
+    def test_wrap_lines_handles_non_string_and_packaged_version(self):
+        engine = object.__new__(self.launcher.FontEngine)
+        class _Probe:
+            def textlength(self, s, font=None):
+                return len(s) * 8
+        self.assertEqual(engine.wrap_lines(_Probe(), None, None, 0), [""])
+        self.assertEqual(engine.wrap_lines(_Probe(), (0, 7, 0), None, 0), ["(0, 7, 0)"])
+        self.assertEqual(engine.wrap_lines(_Probe(), "v0.7.0\nline2", None, 200), ["v0.7.0", "line2"])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "VERSION").write_text("0.7.0\n", encoding="ascii")
+            ver_tup = self.launcher.updater.installed_version(Path(tmp))
+            self.assertEqual(ver_tup, (0, 7, 0))
+            self.assertEqual(f"v{self.launcher.updater.version_text(ver_tup)}", "v0.7.0")
+
 
 if __name__ == "__main__":
     unittest.main()

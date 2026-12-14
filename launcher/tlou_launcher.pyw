@@ -4326,10 +4326,11 @@ class FontEngine:
         return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
     def wrap_lines(self, draw, text, fnt, max_width):
+        text = "" if text is None else str(text)
         if max_width <= 0:
             return text.splitlines() or [""]
         lines = []
-        for para in (text or "").splitlines() or [""]:
+        for para in text.splitlines() or [""]:
             if not para:
                 lines.append("")
                 continue
@@ -5096,7 +5097,8 @@ class Launcher(tk.Tk):
         sys_box.pack(fill="x", pady=(0, 10))
         sys_box.bind("<<ComboboxSelected>>", lambda _: (sys_box.selection_clear(), self.save()))
 
-        ver = updater.installed_version(ROOT) or "dev-source"
+        ver_tup = updater.installed_version(ROOT)
+        ver = f"v{updater.version_text(ver_tup)}" if ver_tup else "dev-source"
         CrispLabel(side_bottom, self.fonts, text=ver, bg=SIDEBAR_BG, fg=SUBTLE,
                    weight="regular", size=11).pack(anchor="w")
 
