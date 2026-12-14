@@ -21,14 +21,90 @@ ROOT = Path(__file__).resolve().parent.parent
 UPDATE_SUFFIXES = ("-patch", "-update")
 
 
+def find_ci(folder, *parts):
+    """Case-insensitive path lookup inside `folder`, safe against OSError."""
+    cur = Path(folder)
+    for part in parts:
+        try:
+            exact = cur / part
+            if exact.exists():
+                cur = exact
+                continue
+            target = part.lower()
+            match = next((p for p in cur.iterdir() if p.name.lower() == target), None)
+        except OSError:
+            return None
+        if match is None:
+            return None
+        cur = match
+    return cur
+
+
+def resolve_game_folder(folder):
+    """Locate the directory containing eboot.bin (direct, CUSA00552/Image0/uroot, or depth<=2)."""
+    base = Path(folder)
+    if not base.is_dir():
+        return None
+    direct = find_ci(base, "eboot.bin")
+    if direct and direct.is_file():
+        return base
+    preferred, fallback = [], []
+    candidates = [base / "CUSA00552", base / "Image0", base / "uroot"]
+    try:
+        for child in sorted(base.iterdir()):
+            try:
+                if child.is_dir() and child not in candidates:
+                    candidates.append(child)
+            except OSError:
+                continue
+        for child in list(candidates):
+            try:
+                if child.is_dir():
+                    for sub in sorted(child.iterdir()):
+                        if sub.is_dir() and sub not in candidates:
+                            candidates.append(sub)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            eb = find_ci(cand, "eboot.bin")
+            if eb and eb.is_file():
+                low_name = cand.name.lower()
+                sfo_ok = bool(find_ci(cand, "sce_sys", "param.sfo"))
+                is_patch = low_name.endswith(UPDATE_SUFFIXES)
+                target_list = fallback if is_patch else preferred
+                target_list.append((0 if (sfo_ok and "cusa00552" in low_name) else (1 if sfo_ok else 2), cand))
+        except OSError:
+            continue
+    if preferred:
+        preferred.sort(key=lambda item: item[0])
+        return preferred[0][1]
+    if fallback:
+        fallback.sort(key=lambda item: item[0])
+        return fallback[0][1]
+    return None
+
+
 def find_update(game):
     chosen = os.environ.get("TLOU_UPDATE", "")
     if chosen == "0":
         return None
     candidates = [Path(chosen)] if chosen else [game.parent / (game.name + s) for s in UPDATE_SUFFIXES]
     for candidate in candidates:
-        for root in (candidate / "uroot", candidate):
-            if (root / "eboot.bin").is_file() and (root / "sce_sys/param.sfo").is_file():
+        roots = [candidate / "uroot", candidate]
+        try:
+            if candidate.is_dir():
+                for child in sorted(candidate.iterdir()):
+                    if child.is_dir() and child not in roots:
+                        roots.append(child)
+        except OSError:
+            pass
+        for root in roots:
+            eb = find_ci(root, "eboot.bin")
+            sfo = find_ci(root, "sce_sys", "param.sfo")
+            if eb and eb.is_file() and sfo and sfo.is_file():
                 return root.resolve()
     return None
 
@@ -52,7 +128,9 @@ def merged_with_base_executable(game):
     """A game folder the update was merged into (it holds patch.psarc) whose eboot.bin is still
     1.00's: the merge kept the game's executable (12 Nov 2026 reports; 1.00 then stopped at
     sceRemoteplayGetConnectionStatus)."""
-    return (game / "patch.psarc").is_file() and base_executable(game / "eboot.bin")
+    patch_file = find_ci(game, "patch.psarc")
+    eboot_file = find_ci(game, "eboot.bin")
+    return bool(patch_file and patch_file.is_file() and eboot_file and base_executable(eboot_file))
 
 
 def app_version(folder):
@@ -60,7 +138,10 @@ def app_version(folder):
     sys.path.insert(0, str(ROOT / "gow3_pc/scripts"))
     try:
         from prepare import sfo
-        return sfo((folder / "sce_sys/param.sfo").read_bytes()).get("APP_VER")
+        sfo_file = find_ci(folder, "sce_sys", "param.sfo")
+        if sfo_file is None or not sfo_file.is_file():
+            return None
+        return sfo(sfo_file.read_bytes()).get("APP_VER")
     except (OSError, ValueError, ImportError):
         return None
     finally:
@@ -78,10 +159,20 @@ def boot_view(base, update):
             if entry.is_file() and entry.name.lower() == "eboot.bin":
                 chosen["eboot.bin"] = ("eboot.bin", entry)
             elif entry.is_dir() and entry.name.lower() in ("sce_module", "sce_sys"):
+                top = entry.name.lower()
                 for path in entry.rglob("*"):
                     if path.is_file():
-                        relative = path.relative_to(layer)
-                        chosen[str(relative).lower()] = (str(relative), path)
+                        sub = path.relative_to(entry).as_posix()
+                        rel_lower = f"{top}/{sub.lower()}"
+                        if rel_lower == "sce_sys/param.sfo":
+                            canonical_rel = "sce_sys/param.sfo"
+                        elif rel_lower == "sce_module/libscefios2.prx":
+                            canonical_rel = "sce_module/libSceFios2.prx"
+                        elif rel_lower == "sce_module/libc.prx":
+                            canonical_rel = "sce_module/libc.prx"
+                        else:
+                            canonical_rel = f"{top}/{sub}"
+                        chosen[rel_lower] = (canonical_rel, path)
     view = gow3_data.data_root(ROOT) / "views" / ("boot-" + (update or base).name)
     for relative, source in chosen.values():
         dest = view / relative
@@ -563,10 +654,20 @@ def main():
                         help="Saves and game settings folder (default: the player data's tlou-user, "
                              "analysis/tlou-user or GOW3_DATA_DIR): a test profile leaves the player's saves alone")
     args = parser.parse_args()
-    game = args.game.resolve()
-    if not game.is_dir():
-        raise SystemExit(f"Game folder not found: {game} (select it in the launcher, or use "
-                         f"--game <folder>)")
+    data = gow3_data.data_root(ROOT)
+    candidate = args.game
+    resolved = resolve_game_folder(candidate) if candidate.is_dir() else None
+    if resolved is None and candidate == ROOT.parent / "CUSA00552":
+        try:
+            saved_game = json.loads((data / "tlou-user/launcher.json").read_text(encoding="utf-8")).get("folders", {}).get("game")
+        except (OSError, ValueError, AttributeError):
+            saved_game = None
+        if saved_game:
+            resolved = resolve_game_folder(Path(saved_game))
+    if resolved is None:
+        raise SystemExit(f"Game folder not found or missing eboot.bin: {candidate.resolve()} "
+                         "(select it in the launcher, or pass --game <folder>)")
+    game = resolved.resolve()
     update = find_update(game)
     if update:
         print(f"Game {game} (version {app_version(game)}) with its update {update} "

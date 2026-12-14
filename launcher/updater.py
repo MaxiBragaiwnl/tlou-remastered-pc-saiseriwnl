@@ -35,14 +35,14 @@ USER_AGENT = "TLOU-Remastered-Launcher"
 if sys.platform == "win32":
     ASSET = "TLOU-Remastered-windows.zip"
     REQUIRED = ("TLOU Launcher.exe", "VERSION", "python/pythonw.exe", "launcher/tlou_launcher.pyw",
-                "launcher/banner.png", "launcher/updater.py", "tools/apply_update.py", "tools/probe_tlou.py",
-                "gow3_pc/out/gow3-probe.exe")
+                "launcher/banner.png", "launcher/fonts/FiraSans-Regular.ttf", "launcher/updater.py",
+                "tools/apply_update.py", "tools/probe_tlou.py", "gow3_pc/out/gow3-probe.exe")
 else:
     ASSET = "TLOU-Remastered-linux.zip"
     REQUIRED = ("VERSION", "TLOU-Launcher", "TLOU-Game", "python/bin/python3",
-                "launcher/tlou_launcher.pyw", "launcher/banner.png", "launcher/updater.py",
-                "tools/apply_update.py", "tools/probe_tlou.py", "tools/run_game.py",
-                "gow3_pc/out/gow3-probe")
+                "launcher/tlou_launcher.pyw", "launcher/banner.png", "launcher/fonts/FiraSans-Regular.ttf",
+                "launcher/updater.py", "tools/apply_update.py", "tools/probe_tlou.py",
+                "tools/run_game.py", "gow3_pc/out/gow3-probe")
 
 
 class UpdateError(Exception):

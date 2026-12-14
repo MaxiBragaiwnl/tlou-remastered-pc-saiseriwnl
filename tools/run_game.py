@@ -93,6 +93,14 @@ def main():
     switches = launcher.read_switches()
     overrides = launcher.read_overrides()
     folders = launcher.read_folders()
+    if folders.get("game"):
+        resolved = launcher.resolve_game_folder(folders["game"])
+        if resolved is not None:
+            folders["game"] = str(resolved)
+    else:
+        discovered = launcher.discover_game_folder(folders, require_eboot=True)
+        if discovered is not None:
+            folders["game"] = str(discovered)
     env = launcher.game_env(switches, overrides=overrides, folders=folders)
     command = launcher.game_command(python_exe(), folders, args.seconds) + extra
 

@@ -1586,7 +1586,12 @@ CONTROL_TEXT = {
 # The art is the player's own dump's (sce_sys), read at run time: no game file in the repository.
 ART = ["sce_sys/pic1.png", "sce_sys/pic0.png"]
 # Folders the player can change; empty is the default. {key: (text key, default)}.
-FOLDERS = {"game": ("game_folder", GAME), "saves": ("saves_folder", USER), "cache": ("cache_folder", USER / "cache")}
+FOLDERS = {
+    "game": ("game_folder", GAME),
+    "update": ("update_folder", GAME.with_name(GAME.name + "-patch")),
+    "saves": ("saves_folder", USER),
+    "cache": ("cache_folder", USER / "cache"),
+}
 # The update is the one next to the game folder (tools/probe_tlou.py find_update).
 UI_LANGUAGES = {"pt": "Português", "en": "English", "es": "Español", "fr": "Français", "de": "Deutsch",
                 "it": "Italiano", "pl": "Polski", "ru": "Русский", "ja": "日本語"}
@@ -2372,8 +2377,9 @@ def merged_with_base_executable(game):
         return bool(tool("probe_tlou").merged_with_base_executable(Path(game)))
     except Exception:
         game = Path(game)
-        eboot = game / "eboot.bin"
-        return (game / "patch.psarc").is_file() and eboot.is_file() and base_executable(eboot)
+        eboot = eboot_path(game)
+        patch = find_ci(game, "patch.psarc")
+        return patch is not None and patch.is_file() and eboot is not None and base_executable(eboot)
 
 
 # Under the game folder (Folders window): green when the game's executable is 1.11's or update 1.11 is
@@ -2458,16 +2464,16 @@ def base_executable(eboot):
 def check_update_folder(folder, game):
     """(update folder, None) when `folder` (or its uroot) holds update 1.11 of the game in `game`,
     else (None, (text key, values))."""
-    folder = Path(folder)
-    root = next((candidate for candidate in (folder / "uroot", folder)
-                 if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
+    root = resolve_update_folder(folder)
     if root is None:
         return None, ("update_no_files",)
     if root.resolve() == Path(game).resolve():
         return None, ("update_is_game",)
     try:
-        update = sfo_values(root / "sce_sys/param.sfo")
-        base = sfo_values(Path(game) / "sce_sys/param.sfo") if (Path(game) / "sce_sys/param.sfo").is_file() else {}
+        upd_sfo = find_ci(root, "sce_sys", "param.sfo")
+        base_sfo = find_ci(Path(game), "sce_sys", "param.sfo")
+        update = sfo_values(upd_sfo)
+        base = sfo_values(base_sfo) if (base_sfo is not None and base_sfo.is_file()) else {}
     except (OSError, ValueError, struct.error, IndexError) as error:
         return None, ("update_sfo_error", str(error))
     if update.get("CATEGORY") != "gp":
@@ -2479,24 +2485,131 @@ def check_update_folder(folder, game):
     return root, None
 
 
-def found_update(game):
-    """The update tools/probe_tlou.py finds next to the game folder without a chosen one, or None."""
+def find_ci(folder, *parts):
+    """Case-insensitive child path lookup inside `folder`, safe against OSError."""
+    cur = Path(folder)
+    for part in parts:
+        try:
+            exact = cur / part
+            if exact.exists():
+                cur = exact
+                continue
+            target = part.lower()
+            match = next((p for p in cur.iterdir() if p.name.lower() == target), None)
+        except OSError:
+            return None
+        if match is None:
+            return None
+        cur = match
+    return cur
+
+
+def eboot_path(folder):
+    """Case-insensitive eboot.bin path inside `folder`, or None."""
+    eb = find_ci(folder, "eboot.bin")
+    return eb if (eb is not None and eb.is_file()) else None
+
+
+def resolve_game_folder(selected):
+    """Resolve user-selected directory (direct, parent TLOU/, Image0/, or uroot/) to the eboot folder."""
+    if not selected:
+        return None
+    base = Path(selected)
+    try:
+        if not base.is_dir():
+            return None
+    except OSError:
+        return None
+    if eboot_path(base) is not None:
+        return base
+    candidates = [base / "CUSA00552", base / "Image0", base / "uroot"]
+    try:
+        for child in sorted(base.iterdir()):
+            try:
+                if child.is_dir() and child not in candidates:
+                    candidates.append(child)
+            except OSError:
+                continue
+        for child in list(candidates):
+            try:
+                if child.is_dir():
+                    for sub in sorted(child.iterdir()):
+                        if sub.is_dir() and sub not in candidates:
+                            candidates.append(sub)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    preferred, fallback = [], []
+    for cand in candidates:
+        try:
+            if eboot_path(cand) is None:
+                continue
+            low = cand.name.lower()
+            sfo_ok = bool(find_ci(cand, "sce_sys", "param.sfo"))
+            is_patch = low.endswith(("-patch", "-update"))
+            bucket = fallback if is_patch else preferred
+            bucket.append((0 if (sfo_ok and "cusa00552" in low) else (1 if sfo_ok else 2), cand))
+        except OSError:
+            continue
+    if preferred:
+        preferred.sort(key=lambda item: item[0])
+        return preferred[0][1]
+    if fallback:
+        fallback.sort(key=lambda item: item[0])
+        return fallback[0][1]
+    return None
+
+
+def resolve_update_folder(selected):
+    """Resolve selected update folder (uroot/, direct, or immediate child with eboot.bin + param.sfo)."""
+    if not selected:
+        return None
+    base = Path(selected)
+    try:
+        if not base.is_dir():
+            return None
+    except OSError:
+        return None
+    roots = [base / "uroot", base]
+    try:
+        for child in sorted(base.iterdir()):
+            if child.is_dir() and child not in roots:
+                roots.append(child)
+    except OSError:
+        pass
+    for root in roots:
+        try:
+            sfo_file = find_ci(root, "sce_sys", "param.sfo")
+            if eboot_path(root) is not None and sfo_file is not None and sfo_file.is_file():
+                return root
+        except OSError:
+            continue
+    return None
+
+
+def found_update(game, folders=None):
+    """Explicit update folder if set, else the update found beside the game folder (-patch / -update)."""
+    if folders and folders.get("update"):
+        resolved = resolve_update_folder(folders["update"])
+        if resolved is not None:
+            return resolved
     game = Path(game)
     for candidate in (game.parent / (game.name + s) for s in ("-patch", "-update")):
-        for root in (candidate / "uroot", candidate):
-            if (root / "eboot.bin").is_file() and (root / "sce_sys/param.sfo").is_file():
-                return root
+        resolved = resolve_update_folder(candidate)
+        if resolved is not None:
+            return resolved
     return None
 
 
 def game_has_update(folders):
     """True when the game folder's own eboot.bin is 1.11's (the update merged in), or when the update
-    folder next to it holds update 1.11 of this game."""
+    folder holds update 1.11 of this game."""
     game = game_folder(folders)
-    eboot = game / "eboot.bin"
-    if eboot.is_file() and not base_executable(eboot):
+    eb = eboot_path(game)
+    if eb is not None and not base_executable(eb):
         return True
-    update = found_update(game)
+    update = found_update(game, folders)
     return update is not None and check_update_folder(update, game)[1] is None
 
 BG = "#0a0c10"
@@ -2693,6 +2806,24 @@ def read_auto_hardware_done(path=None):
     return bool(saved)
 
 
+def read_ui_font_scale(path=None):
+    """Reads saved launcher UI font percentage (85-150, default 100)."""
+    try:
+        val = int(json.loads((path or SWITCHES).read_text(encoding="utf-8")).get("ui_font_scale", 100))
+        return max(85, min(150, val))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 100
+
+
+def read_auto_update_check(path=None):
+    """Whether startup GitHub update prompt is enabled (defaults to True)."""
+    try:
+        val = json.loads((path or SWITCHES).read_text(encoding="utf-8")).get("auto_update_check", True)
+        return bool(val)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True
+
+
 def read_folders(path=None):
     """{key: folder} chosen in the launcher; a missing or empty one is the default."""
     try:
@@ -2713,23 +2844,34 @@ def discover_game_folder(folders=None, require_eboot=True):
     if folders.get("game"):
         candidates.append(Path(folders["game"]))
     candidates.extend([GAME, ROOT / "CUSA00552"])
-    try:
-        for child in sorted(ROOT.parent.iterdir()):
-            try:
-                if child.is_dir():
-                    cand = child / "CUSA00552"
-                    if cand.is_dir() and cand not in candidates:
-                        candidates.append(cand)
-            except OSError:
+    search_roots = [ROOT.parent]
+    for sub in ("Desktop", "Escritorio", "Games", "Downloads"):
+        d = Path.home() / sub
+        if d not in search_roots:
+            search_roots.append(d)
+    for base_dir in search_roots:
+        try:
+            if not base_dir.is_dir():
                 continue
-    except OSError:
-        pass
+            for child in sorted(base_dir.iterdir()):
+                try:
+                    if child.is_dir():
+                        cand = child / "CUSA00552"
+                        if cand.is_dir() and cand not in candidates:
+                            candidates.append(cand)
+                        elif child.name.upper() == "CUSA00552" and child not in candidates:
+                            candidates.append(child)
+                except OSError:
+                    continue
+        except OSError:
+            continue
     for cand in candidates:
         try:
             if require_eboot:
-                if (cand / "eboot.bin").is_file():
-                    return cand
-            elif any((cand / rel).is_file() for rel in ART) or (cand / GAME_ICON).is_file():
+                resolved = resolve_game_folder(cand)
+                if resolved is not None:
+                    return resolved
+            elif any((find_ci(cand, *Path(rel).parts) or cand / rel).is_file() for rel in (*ART, GAME_ICON)):
                 return cand
         except OSError:
             continue
@@ -2746,6 +2888,19 @@ def game_command(python, folders, seconds=0):
     return command
 
 
+def _existing_dir(path_str):
+    """Returns `path_str` or its nearest existing parent directory (safe for filedialog initialdir)."""
+    if path_str:
+        cur = Path(path_str)
+        for cand in (cur, *cur.parents):
+            try:
+                if cand.is_dir():
+                    return cand
+            except OSError:
+                continue
+    return ROOT if ROOT.is_dir() else Path.home()
+
+
 def load_art(width, height, game=None):
     """The dump's key art, covering width x height and kept to its right edge; None without it."""
     folder = Path(game) if game else None
@@ -2753,7 +2908,17 @@ def load_art(width, height, game=None):
     fallback = discover_game_folder(require_eboot=False)
     if fallback and fallback not in candidates:
         candidates.append(fallback)
-    path = next((f / p for f in candidates if f for p in ART if (f / p).is_file()), None)
+    path = None
+    for f in candidates:
+        if not f:
+            continue
+        for rel in ART:
+            match = find_ci(f, *Path(rel).parts)
+            if match is not None and match.is_file():
+                path = match
+                break
+        if path is not None:
+            break
     if path is None:
         return None
     try:
@@ -2779,8 +2944,8 @@ def game_exe():
 
 def make_game_ico(game, destination):
     """The dump's icon as an .ico for the shortcut; False without the picture or Pillow."""
-    picture = Path(game) / GAME_ICON
-    if not picture.is_file():
+    picture = find_ci(Path(game), *Path(GAME_ICON).parts)
+    if picture is None or not picture.is_file():
         return False
     try:
         from PIL import Image
@@ -2839,6 +3004,9 @@ def game_env(switches, base=None, overrides=None, folders=None):
     env["GOW3_GUEST_PRIORITY"] = overrides.get("GOW3_GUEST_PRIORITY", "1")
     if folders and folders.get("cache"):
         env["GOW3_GPU_CACHE_DIR"] = folders["cache"]
+    if folders and folders.get("update"):
+        upd = resolve_update_folder(folders["update"]) or Path(folders["update"])
+        env["TLOU_UPDATE"] = str(upd)
     env["TLOU_JOB_SLEEP"] = "1" if switches["job_sleep"] else "0"
     env["TLOU_PRO_SHADOWS"] = "1" if switches["pro_shadows"] else "0"
     env["TLOU_AMBIENT_SHADOWS"] = "half" if switches.get("ambient_half", True) else "quarter"
@@ -2873,8 +3041,9 @@ def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=No
         "--warm-cache",
         "--migrate-profile",
     ]
-    if game_dir and (Path(game_dir) / "eboot.bin").is_file():
-        cmd += ["--game", str(game_dir)]
+    resolved_game = resolve_game_folder(game_dir) if game_dir else None
+    if resolved_game is not None:
+        cmd += ["--game", str(resolved_game)]
     if resolution:
         cmd += ["--resolution", str(resolution)]
     if json_path:
@@ -3370,8 +3539,8 @@ class PadView:
         c.create_polygon([v + (6 if i % 2 == 0 else 8) for i, v in enumerate(flat)], smooth=True, splinesteps=24,
                          fill="#050505")
         c.create_polygon(flat, smooth=True, splinesteps=24, fill="#1c1c1c", outline="#303030", width=2)
-        small = ("Segoe UI Semibold", 8)
-        tiny = ("Segoe UI", 7)
+        small = ui_tk_font(8, "semibold")
+        tiny = ui_tk_font(7)
 
         # Triggers (a gauge that fills) and shoulder buttons.
         for side, x0 in (("l", 150), ("r", W - 250)):
@@ -3495,9 +3664,23 @@ FORK_I18N = {
         "nav_overview": "Inicio",
         "nav_graphics": "Gráficos & Escalado",
         "nav_lighting": "Iluminación & FX",
-        "nav_optimizations": "Optimizaciones",
-        "nav_controls": "Overlay & Mando",
+        "nav_options": "Opciones & Monitoreo",
+        "nav_optimizations": "Motor & Latencia",
+        "nav_controls": "Controles",
         "nav_files": "Carpetas & Info",
+        "update_folder": "Actualización v1.11 (Opcional)",
+        "card_ui_options": "Interfaz del Launcher y Tamaño de Fuente",
+        "ui_font_scale": "Tamaño de fuente base del launcher",
+        "ui_font_note": "Escala todas las letras del launcher. Al maximizar o agrandar la ventana, el texto también crece automáticamente.",
+        "card_monitoring": "Monitoreo de Rendimiento y Telemetría",
+        "card_overview_game": "Carpeta del Juego y Arranque",
+        "overview_game_hint": "Ruta actual: {}",
+        "choose_game_btn": "Elegir carpeta del juego…",
+        "choose_update_btn": "Elegir Update v1.11…",
+        "overview_cache_subtitle": "Precompila pipelines y empaqueta shaders antes de jugar para reducir pausas y tirones al cargar zonas nuevas.",
+        "no_eboot_smart": "No se encontró eboot.bin dentro de la carpeta elegida ni en subcarpetas CUSA00552.",
+        "game_selected_ok": "Carpeta del juego guardada: {}",
+        "update_selected_ok": "Carpeta de actualización guardada: {}",
         "card_hardware": "Hardware Detectado y Configuración Óptima",
         "hw_auto_desc": "Detecta GPU, VRAM, CPU, RAM y sistema en cualquier equipo para aplicar los ajustes recomendados.",
         "hw_apply_btn": "Detectar y aplicar mejor config",
@@ -3624,14 +3807,38 @@ FORK_I18N = {
             "• Tecnologías integradas: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
             "• Launcher & Updater base: Uncharted PC Port (BilalReloaded) / RecompLauncher"
         ),
+        "card_updates": "Actualizaciones del Launcher (GitHub)",
+        "updates_desc": "Busca automáticamente en MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl cada vez que abres el launcher y propone actualizar si hay una versión nueva.",
+        "auto_update_check": "Buscar actualizaciones en GitHub al iniciar y proponer actualizar",
+        "check_updates_btn": "Buscar actualizaciones ahora",
+        "update_checking": "Consultando releases en GitHub...",
+        "update_up_to_date": "Ya estás en la última versión (v{})",
+        "update_latest_remote": "Última versión publicada en GitHub: v{} (ejecutándose desde código fuente)",
+        "update_ready_fmt": "¡Nueva versión v{} disponible ({} MB)!",
+        "update_check_err": "No se pudo consultar GitHub ({})",
+        "update_prompt_msg": "¡Hay una nueva actualización del launcher disponible en GitHub!\n\nVersión instalada: v{}\nNueva versión: v{} ({} MB)\n\n{}\n¿Quieres descargarla e instalarla ahora?",
     },
     "en": {
         "nav_overview": "Overview",
         "nav_graphics": "Graphics & Scaling",
         "nav_lighting": "Lighting & FX",
-        "nav_optimizations": "Optimizations",
-        "nav_controls": "Overlay & Input",
+        "nav_options": "Options & Monitoring",
+        "nav_optimizations": "Engine & Latency",
+        "nav_controls": "Controls",
         "nav_files": "Folders & Info",
+        "update_folder": "Update v1.11 folder (Optional)",
+        "card_ui_options": "Launcher Interface & Font Scale",
+        "ui_font_scale": "Launcher base font size",
+        "ui_font_note": "Adjusts text size across the launcher. Maximizing or enlarging the window also scales fonts up automatically.",
+        "card_monitoring": "Performance Monitoring & Telemetry",
+        "card_overview_game": "Game Location & Boot Readiness",
+        "overview_game_hint": "Active path: {}",
+        "choose_game_btn": "Choose Game Folder…",
+        "choose_update_btn": "Choose Update v1.11…",
+        "overview_cache_subtitle": "Pre-warm pipelines and pack shaders before playing to cut first-visit stutter and loading hitches.",
+        "no_eboot_smart": "Could not find eboot.bin in the selected folder or CUSA00552 subfolders.",
+        "game_selected_ok": "Game folder saved: {}",
+        "update_selected_ok": "Update folder saved: {}",
         "card_hardware": "Detected Hardware & Auto-Configuration",
         "hw_auto_desc": "Detects GPU, VRAM, CPU, RAM and OS on any PC to apply the optimal performance and visual balance.",
         "hw_apply_btn": "Detect & Apply Optimal Config",
@@ -3758,14 +3965,38 @@ FORK_I18N = {
             "• Integrated technologies: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
             "• Base Launcher & Updater: Uncharted PC Port (BilalReloaded) / RecompLauncher"
         ),
+        "card_updates": "Launcher Updates (GitHub)",
+        "updates_desc": "Checks MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl on startup and prompts you whenever a newer release is published.",
+        "auto_update_check": "Check GitHub for updates on startup and prompt to update",
+        "check_updates_btn": "Check for updates now",
+        "update_checking": "Checking GitHub releases...",
+        "update_up_to_date": "You are on the latest version (v{})",
+        "update_latest_remote": "Latest GitHub release: v{} (running from source tree)",
+        "update_ready_fmt": "New version v{} available ({} MB)!",
+        "update_check_err": "Could not reach GitHub ({})",
+        "update_prompt_msg": "A new launcher update is available on GitHub!\n\nInstalled version: v{}\nNew version: v{} ({} MB)\n\n{}\nDo you want to download and install it now?",
     },
     "pt": {
         "nav_overview": "Início",
         "nav_graphics": "Gráficos & Escala",
         "nav_lighting": "Iluminação & FX",
-        "nav_optimizations": "Otimizações",
-        "nav_controls": "Overlay & Controle",
+        "nav_options": "Opções & Monitoramento",
+        "nav_optimizations": "Motor & Latência",
+        "nav_controls": "Controles",
         "nav_files": "Pastas & Info",
+        "update_folder": "Atualização v1.11 (Opcional)",
+        "card_ui_options": "Interface do Launcher e Tamanho da Fonte",
+        "ui_font_scale": "Tamanho base da fonte do launcher",
+        "ui_font_note": "Ajusta o tamanho dos textos do launcher. Ao maximizar a janela, a fonte também amplia automaticamente.",
+        "card_monitoring": "Monitoramento de Desempenho e Telemetria",
+        "card_overview_game": "Pasta do Jogo e Inicialização",
+        "overview_game_hint": "Caminho atual: {}",
+        "choose_game_btn": "Escolher pasta do jogo…",
+        "choose_update_btn": "Escolher Update v1.11…",
+        "overview_cache_subtitle": "Pré-compile pipelines e empacote shaders antes de jogar para reduzir engasgos em novas áreas.",
+        "no_eboot_smart": "Não foi possível encontrar eboot.bin na pasta selecionada nem em subpastas CUSA00552.",
+        "game_selected_ok": "Pasta do jogo salva: {}",
+        "update_selected_ok": "Pasta de atualização salva: {}",
         "card_hardware": "Hardware Detectado e Configuração Ideal",
         "hw_auto_desc": "Detecta GPU, VRAM, CPU, RAM e sistema em qualquer PC para aplicar os ajustes recomendados.",
         "hw_apply_btn": "Detectar e aplicar melhor config",
@@ -3892,6 +4123,16 @@ FORK_I18N = {
             "• Tecnologias integradas: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
             "• Launcher & Updater base: Uncharted PC Port (BilalReloaded) / RecompLauncher"
         ),
+        "card_updates": "Atualizações do Launcher (GitHub)",
+        "updates_desc": "Verifica em MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl ao iniciar e propõe atualizar quando houver uma nova versão.",
+        "auto_update_check": "Verificar atualizações no GitHub ao iniciar e propor atualizar",
+        "check_updates_btn": "Verificar atualizações agora",
+        "update_checking": "Consultando versões no GitHub...",
+        "update_up_to_date": "Você já está na versão mais recente (v{})",
+        "update_latest_remote": "Última versão no GitHub: v{} (rodando do código-fonte)",
+        "update_ready_fmt": "Nova versão v{} disponível ({} MB)!",
+        "update_check_err": "Não foi possível consultar o GitHub ({})",
+        "update_prompt_msg": "Uma nova atualização do launcher está disponível no GitHub!\n\nVersão instalada: v{}\nNova versão: v{} ({} MB)\n\n{}\nDeseja baixar e instalar agora?",
     },
 }
 
@@ -4243,10 +4484,66 @@ def cache_stats(folder):
     return {"entries": len(entries), "files": files, "mib": total_bytes / (1024 * 1024)}
 
 
-class FontEngine:
-    """Crisp TrueType renderer via Pillow (solving Linux bundled Tk's bitmap-only 'fixed' font)."""
+FONTS_DIR = HERE / "fonts"
+_REGISTERED_FONTS = False
+_UI_TK_FAMILY = None
 
-    def __init__(self):
+
+def register_bundled_fonts():
+    """Registers bundled Fira Sans TTF files privately on Windows so native widgets use them."""
+    global _REGISTERED_FONTS
+    if _REGISTERED_FONTS:
+        return True
+    if sys.platform == "win32" and FONTS_DIR.is_dir():
+        try:
+            for ttf in sorted(FONTS_DIR.glob("*.ttf")):
+                ctypes.windll.gdi32.AddFontResourceExW(str(ttf), 0x10, 0)  # FR_PRIVATE
+        except Exception:
+            pass
+    _REGISTERED_FONTS = True
+    return True
+
+
+def tk_ui_font_family():
+    """Distinctive typography for native Tk widgets across Windows & Linux (not stock Segoe UI)."""
+    global _UI_TK_FAMILY
+    if _UI_TK_FAMILY is not None:
+        return _UI_TK_FAMILY
+    register_bundled_fonts()
+    preferred = (
+        "Fira Sans", "Fira Sans SemiBold", "Bahnschrift", "Rubik",
+        "Ubuntu", "Liberation Sans", "Noto Sans", "Verdana", "DejaVu Sans",
+    )
+    try:
+        available = list(tkfont.families())
+        lower_map = {name.lower(): name for name in available}
+        for name in preferred:
+            if name.lower() in lower_map:
+                _UI_TK_FAMILY = lower_map[name.lower()]
+                return _UI_TK_FAMILY
+    except Exception:
+        pass
+    _UI_TK_FAMILY = "Fira Sans" if sys.platform == "win32" else "Sans"
+    return _UI_TK_FAMILY
+
+
+def ui_tk_font(size=10, weight="regular", scale=1.0, underline=False):
+    sz = max(7, round(size * max(0.80, min(1.65, scale))))
+    styles = []
+    if weight in ("bold", "semibold"):
+        styles.append("bold")
+    if underline:
+        styles.append("underline")
+    fam = tk_ui_font_family()
+    return (fam, sz, *styles) if styles else (fam, sz)
+
+
+class FontEngine:
+    """Crisp Fira Sans TrueType renderer via Pillow across Windows & Linux (distinct fork typography)."""
+
+    def __init__(self, scale=1.0):
+        register_bundled_fonts()
+        self.scale = scale
         self.pil = False
         self.has_tk_ttf = False
         self.paths = {}
@@ -4254,7 +4551,7 @@ class FontEngine:
         self._photos = {}
         try:
             self.has_tk_ttf = len(tkfont.families()) > 4
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             self.has_tk_ttf = False
         try:
             from PIL import Image, ImageDraw, ImageFont, ImageTk
@@ -4268,45 +4565,51 @@ class FontEngine:
             pass
 
     def _discover(self):
+        bundled = {
+            "regular": [FONTS_DIR / "FiraSans-Regular.ttf"],
+            "semibold": [FONTS_DIR / "FiraSans-SemiBold.ttf", FONTS_DIR / "FiraSans-Bold.ttf"],
+            "bold": [FONTS_DIR / "FiraSans-Bold.ttf", FONTS_DIR / "FiraSansCondensed-Bold.ttf"],
+            "mono": [],
+        }
         if sys.platform == "win32":
             win = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
             candidates = {
-                "regular": [win / "segoeui.ttf", win / "arial.ttf"],
-                "semibold": [win / "seguisb.ttf", win / "segoeuib.ttf", win / "arialbd.ttf"],
-                "bold": [win / "segoeuib.ttf", win / "arialbd.ttf"],
-                "mono": [win / "consola.ttf", win / "cour.ttf"],
+                "regular": [*bundled["regular"], win / "bahnschrift.ttf", win / "verdana.ttf", win / "arial.ttf"],
+                "semibold": [*bundled["semibold"], win / "bahnschrift.ttf", win / "verdanab.ttf", win / "arialbd.ttf"],
+                "bold": [*bundled["bold"], win / "bahnschrift.ttf", win / "verdanab.ttf", win / "arialbd.ttf"],
+                "mono": [win / "consola.ttf", *bundled["regular"], win / "cour.ttf"],
             }
         else:
             candidates = {
                 "regular": [
-                    Path("/usr/share/fonts/TTF/OpenSans-Regular.ttf"),
-                    Path("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf"),
+                    *bundled["regular"],
+                    Path("/usr/share/fonts/TTF/FiraSans-Regular.ttf"),
+                    Path("/usr/share/fonts/TTF/Ubuntu-R.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"),
                     Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
                     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
                     Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
-                    Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"),
                 ],
                 "semibold": [
-                    Path("/usr/share/fonts/TTF/OpenSans-SemiBold.ttf"),
-                    Path("/usr/share/fonts/TTF/OpenSans-Bold.ttf"),
+                    *bundled["semibold"],
+                    Path("/usr/share/fonts/TTF/FiraSans-SemiBold.ttf"),
+                    Path("/usr/share/fonts/TTF/FiraSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf"),
                     Path("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
                     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-                    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
-                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf"),
                 ],
                 "bold": [
-                    Path("/usr/share/fonts/TTF/OpenSans-Bold.ttf"),
+                    *bundled["bold"],
+                    Path("/usr/share/fonts/TTF/FiraSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf"),
                     Path("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
                     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-                    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
-                    Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
-                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf"),
                 ],
                 "mono": [
                     Path("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
                     Path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
                     Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+                    *bundled["regular"],
                 ],
             }
         for weight, paths in candidates.items():
@@ -4319,12 +4622,19 @@ class FontEngine:
             self.paths.setdefault("bold", self.paths["semibold"])
             self.paths.setdefault("mono", self.paths["regular"])
 
+    def scaled(self, size, cap=1.80):
+        return max(8, round(size * max(0.80, min(cap, self.scale))))
+
+    def tk_font(self, size=10, weight="regular", underline=False, cap=1.60):
+        return ui_tk_font(size, weight=weight, scale=max(0.80, min(cap, self.scale)), underline=underline)
+
     def font(self, weight="regular", size=13):
-        key = (weight, size)
+        actual = self.scaled(size, cap=2.2)
+        key = (weight, actual)
         if key not in self._fonts:
             path = self.paths.get(weight) or self.paths.get("regular")
             try:
-                self._fonts[key] = self.ImageFont.truetype(path, size)
+                self._fonts[key] = self.ImageFont.truetype(path, actual)
             except Exception:
                 self._fonts[key] = self.ImageFont.load_default()
         return self._fonts[key]
@@ -4359,11 +4669,12 @@ class FontEngine:
     def text_photo(self, text, weight="regular", size=13, fg=TEXT, bg=CARD_BG, wrap=0, align="left", pad_y=2):
         fnt = self.font(weight, size)
         probe = self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
-        lines = self.wrap_lines(probe, text, fnt, wrap)
+        wrap_eff = round(wrap * max(1.0, min(1.65, self.scale))) if wrap > 0 else 0
+        lines = self.wrap_lines(probe, text, fnt, wrap_eff)
         widths = [max(1, int(math.ceil(probe.textlength(line, font=fnt)))) for line in lines]
         bbox = probe.textbbox((0, 0), "Ágy|", font=fnt)
-        line_h = max(size + 3, (bbox[3] - bbox[1]) + 4)
-        w = max(4, (max(widths) if align == "left" else max(wrap, max(widths))) + 4)
+        line_h = max(self.scaled(size) + 3, (bbox[3] - bbox[1]) + 4)
+        w = max(4, (max(widths) if align == "left" else max(wrap_eff, max(widths))) + 4)
         h = max(line_h + pad_y * 2, len(lines) * line_h + pad_y * 2)
         im = self.Image.new("RGBA", (w, h), self.rgba(bg))
         draw = self.ImageDraw.Draw(im)
@@ -4377,25 +4688,30 @@ class FontEngine:
 
     def pill_button_photo(self, width, height, text, bg_fill, fg_color, border_color=None,
                           radius=10, weight="semibold", size=13, outer_bg=BG):
-        scale = 2
-        sw, sh = width * scale, height * scale
+        ss = 2
+        s_btn = max(0.85, min(1.45, self.scale))
+        fnt = self.font(weight, size * ss)
+        probe = self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
+        tw = probe.textlength(text, font=fnt)
+        bbox = probe.textbbox((0, 0), text or "Ag", font=fnt)
+        th = bbox[3] - bbox[1]
+        bw = max(round(width * s_btn), int(math.ceil(tw / ss)) + 28)
+        bh = max(round(height * min(1.38, s_btn)), int(math.ceil(th / ss)) + 14)
+        sw, sh = bw * ss, bh * ss
         im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
         draw = self.ImageDraw.Draw(im)
         b_col = self.rgba(border_color) if border_color else None
-        draw.rounded_rectangle((1, 1, sw - 2, sh - 2), radius=radius * scale,
-                               fill=self.rgba(bg_fill), outline=b_col, width=scale if b_col else 0)
-        fnt = self.font(weight, size * scale)
-        tw = draw.textlength(text, font=fnt)
-        bbox = draw.textbbox((0, 0), text, font=fnt)
-        th = bbox[3] - bbox[1]
+        draw.rounded_rectangle((1, 1, sw - 2, sh - 2), radius=round(radius * ss * s_btn),
+                               fill=self.rgba(bg_fill), outline=b_col, width=ss if b_col else 0)
         tx = (sw - tw) / 2
         ty = (sh - th) / 2 - bbox[1]
         draw.text((tx, ty), text, font=fnt, fill=self.rgba(fg_color))
-        out = im.resize((width, height), self.Image.LANCZOS)
+        out = im.resize((bw, bh), self.Image.LANCZOS)
         return self.ImageTk.PhotoImage(out)
 
     def sidebar_item_photo(self, width, height, icon_kind, label, active, hover, outer_bg=SIDEBAR_BG):
         scale = 2
+        s_ui = max(0.85, min(1.38, self.scale))
         sw, sh = width * scale, height * scale
         im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
         draw = self.ImageDraw.Draw(im)
@@ -4408,8 +4724,8 @@ class FontEngine:
             draw.rounded_rectangle((2, 2, sw - 4, sh - 4), radius=10 * scale,
                                    fill=self.rgba("#141925"))
         col = self.rgba(ACCENT if active else (TEXT if hover else MUTED))
-        ix, iy = 22 * scale, sh // 2
-        s = 7 * scale
+        ix, iy = round(20 * scale * min(1.25, s_ui)), sh // 2
+        s = round(7 * scale * min(1.25, s_ui))
         if icon_kind == "home":
             draw.polygon([(ix, iy - s), (ix + s, iy - 1), (ix + s - 3, iy - 1), (ix + s - 3, iy + s),
                           (ix - s + 3, iy + s), (ix - s + 3, iy - 1), (ix - s, iy - 1)], outline=col, width=3)
@@ -4423,6 +4739,9 @@ class FontEngine:
         elif icon_kind == "bolt":
             draw.polygon([(ix + 2, iy - s - 2), (ix - s + 3, iy + 2), (ix, iy + 2),
                           (ix - 2, iy + s + 2), (ix + s - 3, iy - 2), (ix, iy - 2)], outline=col, width=3)
+        elif icon_kind == "opts":
+            draw.ellipse((ix - 5 * scale, iy - 5 * scale, ix + 5 * scale, iy + 5 * scale), outline=col, width=3)
+            draw.ellipse((ix - 2 * scale, iy - 2 * scale, ix + 2 * scale, iy + 2 * scale), fill=col)
         elif icon_kind == "pad":
             draw.rounded_rectangle((ix - s - 2, iy - s + 3, ix + s + 2, iy + s - 3), radius=6, outline=col, width=3)
             draw.ellipse((ix - 6, iy - 2, ix - 2, iy + 2), fill=col)
@@ -4433,7 +4752,7 @@ class FontEngine:
         fnt = self.font("semibold" if active else "regular", 13 * scale)
         bbox = draw.textbbox((0, 0), label, font=fnt)
         ty = (sh - (bbox[3] - bbox[1])) / 2 - bbox[1]
-        draw.text((40 * scale, ty), label, font=fnt, fill=self.rgba(TEXT if (active or hover) else MUTED))
+        draw.text((round(38 * scale * min(1.25, s_ui)), ty), label, font=fnt, fill=self.rgba(TEXT if (active or hover) else MUTED))
         return self.ImageTk.PhotoImage(im.resize((width, height), self.Image.LANCZOS))
 
     def toggle_photo(self, value, width=44, height=24, bg=CARD_BG):
@@ -4520,33 +4839,39 @@ class FontEngine:
                     gd.line((0, y, width, y), fill=(10, 12, 16, fade))
         draw = self.ImageDraw.Draw(im)
         draw.line((0, height - 1, width, height - 1), fill=self.rgba(BORDER), width=1)
+        s_ui = max(0.85, min(1.38, self.scale))
+        bh = round(22 * s_ui)
+        b_pad = round(16 * s_ui)
         bf = self.font("semibold", 11)
         if hw_badge:
             hw_w = int(draw.textlength(hw_badge, font=bf)) + 22
-            draw.rounded_rectangle((28, 18, 28 + hw_w, 40), radius=10, fill=self.rgba("#141a26", 220),
+            draw.rounded_rectangle((28, b_pad, 28 + hw_w, b_pad + bh), radius=10, fill=self.rgba("#141a26", 220),
                                    outline=self.rgba("#323d52"), width=1)
             hb = draw.textbbox((0, 0), hw_badge, font=bf)
-            draw.text((28 + 11, 18 + (22 - (hb[3] - hb[1])) / 2 - hb[1]), hw_badge,
+            draw.text((28 + 11, b_pad + (bh - (hb[3] - hb[1])) / 2 - hb[1]), hw_badge,
                       font=bf, fill=self.rgba(MUTED))
         if status_badge:
             sb_w = int(draw.textlength(status_badge, font=bf)) + 26
             sx0 = width - 24 - sb_w
-            draw.rounded_rectangle((sx0, 18, sx0 + sb_w, 40), radius=11, fill=self.rgba("#111724", 230),
+            draw.rounded_rectangle((sx0, b_pad, sx0 + sb_w, b_pad + bh), radius=11, fill=self.rgba("#111724", 230),
                                    outline=self.rgba(status_color, 185), width=1)
             sbb = draw.textbbox((0, 0), status_badge, font=bf)
-            draw.ellipse((sx0 + 10, 25, sx0 + 18, 33), fill=self.rgba(status_color))
-            draw.text((sx0 + 23, 18 + (22 - (sbb[3] - sbb[1])) / 2 - sbb[1]), status_badge,
+            dy = b_pad + bh // 2
+            draw.ellipse((sx0 + 10, dy - 4, sx0 + 18, dy + 4), fill=self.rgba(status_color))
+            draw.text((sx0 + 23, b_pad + (bh - (sbb[3] - sbb[1])) / 2 - sbb[1]), status_badge,
                       font=bf, fill=self.rgba(TEXT))
         tf = self.font("bold", 28)
-        draw.text((28, 48), "THE LAST OF US", font=tf, fill=self.rgba(TEXT))
+        y_title = round(46 * s_ui)
+        draw.text((28, y_title), "THE LAST OF US", font=tf, fill=self.rgba(TEXT))
         sf = self.font("semibold", 13)
-        draw.text((30, 84), title_text, font=sf, fill=self.rgba(ACCENT))
+        y_sub = round(84 * s_ui)
+        draw.text((30, y_sub), title_text, font=sf, fill=self.rgba(ACCENT))
         pf = self.font("regular", 12)
         lines = self.wrap_lines(draw, subtitle_text, pf, max(240, width - 300))
-        y = 114
+        y = round(114 * s_ui)
         for line in lines[:2]:
             draw.text((30, y), line, font=pf, fill=self.rgba("#dbe3ef"))
-            y += 18
+            y += round(18 * s_ui)
         return self.ImageTk.PhotoImage(im)
 
 
@@ -4565,9 +4890,11 @@ class CrispLabel(tk.Label):
             self._img = self.engine.text_photo(o["text"], o["weight"], o["size"], o["fg"], o["bg"], o["wrap"], o["align"])
             self.configure(image=self._img, text="")
         else:
-            fnt = ("Segoe UI Semibold" if o["weight"] in ("bold", "semibold") else "Segoe UI", max(8, o["size"] - 3))
+            sz = self.engine.scaled(max(8, o["size"] - 3), 1.65) if self.engine else max(8, o["size"] - 3)
+            fnt = ui_tk_font(sz, weight=o["weight"])
+            wrap_eff = round(o["wrap"] * self.engine.scale) if (o["wrap"] > 0 and self.engine) else o["wrap"]
             self.configure(image="", text=o["text"], fg=o["fg"], bg=o["bg"], font=fnt,
-                           wraplength=o["wrap"] if o["wrap"] > 0 else 0)
+                           wraplength=wrap_eff if wrap_eff > 0 else 0)
 
     def set_text(self, text, fg=None, bg=None):
         changed = text != self._opts["text"] or (fg and fg != self._opts["fg"]) or (bg and bg != self._opts["bg"])
@@ -4624,8 +4951,9 @@ class ModernButton(tk.Label):
             )
             super().configure(image=self._img, text="")
         else:
+            sz = self.engine.scaled(max(9, self._size - 3), 1.65) if self.engine else max(9, self._size - 3)
             super().configure(image="", text=self._text, bg=bg, fg=fg, padx=12, pady=6,
-                              font=("Segoe UI Semibold", max(9, self._size - 3)))
+                              font=ui_tk_font(sz, weight="semibold"))
 
     def _on_enter(self, _):
         self._hover = True
@@ -4720,7 +5048,7 @@ class ModernToggle(tk.Frame):
 
 
 class ModernSlider(tk.Frame):
-    """Smooth dark slider with amber progress track and live numeric badge."""
+    """Smooth dark slider with amber progress track and exact cursor tracking."""
 
     def __init__(self, parent, engine, text, variable, lo, hi, step=5, suffix="%",
                  command=None, bg=CARD_BG, info_cb=None, track_w=176):
@@ -4730,8 +5058,10 @@ class ModernSlider(tk.Frame):
         self.lo, self.hi, self.step, self.suffix = lo, hi, step, suffix
         self.command = command
         self._bg = bg
-        self._tw = track_w
+        self._tw = engine.scaled(track_w, 1.38) if engine else track_w
+        self._ch = engine.scaled(22, 1.35) if engine else 22
         self._pending = None
+        self._dragging = False
         self.columnconfigure(0, weight=1)
 
         top = tk.Frame(self, bg=bg)
@@ -4746,13 +5076,24 @@ class ModernSlider(tk.Frame):
                                   weight="semibold", size=12, align="right")
         self.readout.grid(row=0, column=1, sticky="e")
 
-        self.canvas = tk.Canvas(self, width=track_w, height=20, bg=bg, highlightthickness=0, cursor="hand2")
+        self.canvas = tk.Canvas(self, width=self._tw, height=self._ch, bg=bg, highlightthickness=0, cursor="hand2")
         self.canvas.grid(row=1, column=0, columnspan=2, sticky="ew")
-        self.canvas.bind("<Button-1>", self._drag)
+        self.canvas.bind("<Button-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Configure>", lambda _e: self._redraw())
         self._trace_id = self.variable.trace_add("write", lambda *_: self._redraw())
         self.bind("<Destroy>", self._cleanup, add="+")
         self._redraw()
+
+    def _track_geom(self):
+        cw = self.canvas.winfo_width()
+        w = cw if cw > 24 else self._tw
+        r = max(6, round(self._ch * 0.34))
+        pad = r + 3
+        cy = self._ch // 2
+        bh = max(3, round(self._ch * 0.14))
+        return w, pad, cy, r, bh
 
     def _cleanup(self, event):
         if event.widget is self:
@@ -4769,19 +5110,36 @@ class ModernSlider(tk.Frame):
                     pass
                 self._trace_id = None
 
+    def _schedule_command(self, delay_ms=200):
+        if not self.command:
+            return
+        if self._pending:
+            try:
+                self.after_cancel(self._pending)
+            except tk.TclError:
+                pass
+        self._pending = self.after(delay_ms, self.command)
+
+    def _on_press(self, event):
+        self._dragging = True
+        self._drag(event)
+
+    def _on_release(self, event):
+        self._dragging = False
+        self._drag(event)
+        self._schedule_command(delay_ms=40)
+
     def _drag(self, event):
-        w = max(self._tw, self.canvas.winfo_width())
-        pad = 9
+        w, pad, _cy, _r, _bh = self._track_geom()
         ratio = max(0.0, min(1.0, (event.x - pad) / max(1, w - pad * 2)))
         raw = self.lo + ratio * (self.hi - self.lo)
         snapped = int(round((raw - self.lo) / self.step) * self.step + self.lo)
         snapped = max(self.lo, min(self.hi, snapped))
         if snapped != self.variable.get():
             self.variable.set(snapped)
-        if self.command:
-            if self._pending:
-                self.after_cancel(self._pending)
-            self._pending = self.after(220, self.command)
+        self._redraw()
+        if not self._dragging:
+            self._schedule_command(delay_ms=160)
 
     def _redraw(self):
         if not self.winfo_exists():
@@ -4790,15 +5148,14 @@ class ModernSlider(tk.Frame):
         self.readout.set_text(f"{val}{self.suffix}")
         c = self.canvas
         c.delete("all")
-        w = max(self._tw, c.winfo_reqwidth())
-        pad, cy = 9, 10
+        w, pad, cy, r, bh = self._track_geom()
         span = max(1, w - pad * 2)
         ratio = (val - self.lo) / max(1, self.hi - self.lo)
         kx = pad + ratio * span
-        rounded(c, pad, cy - 3, w - pad, cy + 3, 3, fill="#242c3d", outline="")
+        rounded(c, pad, cy - bh, w - pad, cy + bh, bh, fill="#242c3d", outline="")
         if kx > pad + 2:
-            rounded(c, pad, cy - 3, kx, cy + 3, 3, fill=ACCENT, outline="")
-        c.create_oval(kx - 7, cy - 7, kx + 7, cy + 7, fill="#f8fafc", outline=ACCENT, width=2)
+            rounded(c, pad, cy - bh, kx, cy + bh, bh, fill=ACCENT, outline="")
+        c.create_oval(kx - r, cy - r, kx + r, cy + r, fill="#f8fafc", outline=ACCENT, width=2)
 
 
 class Launcher(tk.Tk):
@@ -4808,6 +5165,7 @@ class Launcher(tk.Tk):
         # Its own taskbar entry and icon, not those of pythonw.exe (a Windows thing).
         if sys.platform == "win32":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TLOU.Remastered.Launcher")
+        register_bundled_fonts()
         super().__init__()
         self.seconds = seconds
         self.process = None
@@ -4821,28 +5179,38 @@ class Launcher(tk.Tk):
         self.controls_window = None
         self.language = read_ui_language()
         self.folders = read_folders()
-        if not self.folders.get("game") and not (GAME / "eboot.bin").is_file():
+        if self.folders.get("game"):
+            resolved = resolve_game_folder(self.folders["game"])
+            if resolved is not None and str(resolved) != self.folders["game"]:
+                self.folders["game"] = str(resolved)
+        elif eboot_path(GAME) is None:
             discovered = discover_game_folder(self.folders, require_eboot=True)
             if discovered is not None:
                 self.folders["game"] = str(discovered)
         self.hw_profile = detect_hardware_profile()
         self.auto_hw_configured = read_auto_hardware_done()
+        self.ui_font_scale_val = read_ui_font_scale()
         self.active_tab = "overview"
         self.saving_blocked = False
         self._status_flash = None
         self._status_flash_after = None
         self._hero_w = 946
         self._hero_resize_job = None
-        self.fonts = FontEngine()
+        self._scale_resize_job = None
+        self._update_prompted = False
+        self._check_updates_busy = False
+        self.update_status_text = ""
+        self.update_status_color = MUTED
+        self.fonts = FontEngine(scale=self.ui_font_scale_val / 100.0)
         # Keep author signature strictly in the window frame title bar as requested.
         self.title(f"The Last of Us Remastered · {FORK_SIGNATURE}")
         self.configure(bg=BG)
         self.minsize(1060, 720)
         self.resizable(True, True)
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}")
-        art_dir = game_folder(self.folders) if any((game_folder(self.folders) / p).is_file() for p in ART) else (
-            discover_game_folder(self.folders, require_eboot=False) or game_folder(self.folders)
-        )
+        gdir = game_folder(self.folders)
+        has_art = any((find_ci(gdir, *Path(p).parts) or gdir / p).is_file() for p in ART)
+        art_dir = gdir if has_art else (discover_game_folder(self.folders, require_eboot=False) or gdir)
         self.art = load_art(self.WIDTH, self.HEIGHT, art_dir)
         self.game_icon = None
         self.set_icon()
@@ -4855,8 +5223,78 @@ class Launcher(tk.Tk):
             self._auto_configure_initial()
         self.build()
         self.refresh()
+        self.bind("<Configure>", self._on_root_configure)
         self.after(3000, lambda: threading.Thread(target=updater.cleanup, args=(ROOT,), daemon=True).start())
-        self.after(1000, self.check_updates)
+        self.after(900, lambda: self.check_updates(prompt_user=bool(self.auto_update_check.get())))
+
+    def _compute_ui_scale(self, width=None, height=None):
+        base = max(85, min(150, int(getattr(self, "ui_font_scale_val", 100)))) / 100.0
+        w = width if width and width > 100 else (self.winfo_width() if self.winfo_exists() and self.winfo_width() > 100 else self.WIDTH)
+        h = height if height and height > 100 else (self.winfo_height() if self.winfo_exists() and self.winfo_height() > 100 else self.HEIGHT)
+        zoomed = False
+        if self.winfo_exists():
+            try:
+                zoomed = self.state() == "zoomed" or bool(self.attributes("-zoomed"))
+            except (tk.TclError, AttributeError):
+                pass
+        rw, rh = w / self.WIDTH, h / self.HEIGHT
+        if rw > 1.03 or rh > 1.03 or zoomed:
+            win_factor = max(1.12 if zoomed else 1.0, min(1.52, (rw + rh) / 2.0, rw * 0.92))
+        else:
+            win_factor = 1.0
+        return round(max(0.85, min(1.80, base * win_factor)), 3)
+
+    def _on_root_configure(self, event):
+        if event.widget is not self or not self.winfo_exists():
+            return
+        target = self._compute_ui_scale(event.width, event.height)
+        if abs(target - self.fonts.scale) >= 0.03:
+            if self._scale_resize_job is not None:
+                try:
+                    self.after_cancel(self._scale_resize_job)
+                except tk.TclError:
+                    pass
+            self._scale_resize_job = self.after(140, self._apply_responsive_scale)
+
+    def _apply_responsive_scale(self):
+        self._scale_resize_job = None
+        if not self.winfo_exists():
+            return
+        target = self._compute_ui_scale()
+        if abs(target - self.fonts.scale) < 0.03:
+            return
+        frac = 0.0
+        if hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
+            try:
+                frac = self.content_canvas.yview()[0]
+            except tk.TclError:
+                pass
+        self.fonts.scale = target
+        self.build()
+        if frac > 0.0 and hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
+            try:
+                self.content_canvas.yview_moveto(frac)
+            except tk.TclError:
+                pass
+
+    def _on_ui_font_scale_changed(self):
+        self.ui_font_scale_val = max(85, min(150, int(self.ui_font_scale.get())))
+        self.save()
+        target = self._compute_ui_scale()
+        if abs(target - self.fonts.scale) >= 0.015:
+            frac = 0.0
+            if hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
+                try:
+                    frac = self.content_canvas.yview()[0]
+                except tk.TclError:
+                    pass
+            self.fonts.scale = target
+            self.build()
+            if frac > 0.0 and hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
+                try:
+                    self.content_canvas.yview_moveto(frac)
+                except tk.TclError:
+                    pass
 
     def set_icon(self):
         """The window's icon, also for the windows opened from this one."""
@@ -4875,8 +5313,8 @@ class Launcher(tk.Tk):
             except (ImportError, OSError, ValueError, tk.TclError):
                 pass
         game = game_folder(self.folders)
-        picture = game / GAME_ICON
-        if picture.is_file():
+        picture = find_ci(game, *Path(GAME_ICON).parts)
+        if picture is not None and picture.is_file():
             try:
                 self.game_icon = tk.PhotoImage(file=str(picture))
                 self.iconphoto(True, self.game_icon)
@@ -5029,35 +5467,43 @@ class Launcher(tk.Tk):
         self.shortcut_labels = {self.t("sc_" + c): name for c, name in (("0", "lt_rs"), ("1", "view_menu"), ("2", "keyboard"))}
         sc_raw = ini.get("menu_shortcut", "keyboard").strip().lower()
         self.menu_shortcut = tk.StringVar(value=key_for(self.shortcut_labels, sc_raw, self.t("sc_2")))
+        self.ui_font_scale = tk.IntVar(value=max(85, min(150, int(getattr(self, "ui_font_scale_val", read_ui_font_scale())))))
+        self.auto_update_check = tk.BooleanVar(value=read_auto_update_check())
         self.saving_blocked = False
 
     def build(self):
-        """Savage Wind-inspired modern desktop shell: sidebar rail, hero banner, 6 card tabs & sticky CTA."""
+        """Modern responsive shell: sidebar rail, hero banner, 7 tabs & sticky CTA."""
         for child in self.winfo_children():
             if child not in (self.debug_window, self.folders_window, self.controls_window,
                              self.post_window, self.light_window):
                 child.destroy()
 
+        self.fonts.scale = self._compute_ui_scale()
+        self.style()
         self._init_vars()
         self._nav_buttons = {}
         self._tab_frames = {}
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
 
+        s_ui = max(0.85, min(1.42, self.fonts.scale))
+        sb_w = round(252 * s_ui)
+
         # ---- Left Sidebar Navigation Rail ----
-        sidebar = tk.Frame(self, bg=SIDEBAR_BG, width=252)
+        sidebar = tk.Frame(self, bg=SIDEBAR_BG, width=sb_w)
         sidebar.grid(row=0, column=0, rowspan=2, sticky="ns")
         sidebar.grid_propagate(False)
         tk.Frame(self, bg=BORDER, width=1).grid(row=0, column=0, rowspan=2, sticky="nse")
 
         brand = tk.Frame(sidebar, bg=SIDEBAR_BG)
-        brand.pack(fill="x", padx=18, pady=(20, 14))
+        brand.pack(fill="x", padx=18, pady=(18, 12))
         logo_lbl = tk.Label(brand, bg=SIDEBAR_BG, bd=0)
         if self.fonts.pil:
-            self._logo_img = self.fonts.logo_badge_photo(game_folder(self.folders), size=44, bg=SIDEBAR_BG)
+            logo_sz = round(44 * min(1.30, s_ui))
+            self._logo_img = self.fonts.logo_badge_photo(game_folder(self.folders), size=logo_sz, bg=SIDEBAR_BG)
             logo_lbl.configure(image=self._logo_img)
         else:
-            logo_lbl.configure(text="TLOU", fg=ACCENT, font=("Segoe UI Semibold", 11))
+            logo_lbl.configure(text="TLOU", fg=ACCENT, font=self.fonts.tk_font(11, "semibold"))
         logo_lbl.pack(side="left")
 
         brand_txt = tk.Frame(brand, bg=SIDEBAR_BG)
@@ -5067,12 +5513,13 @@ class Launcher(tk.Tk):
         CrispLabel(brand_txt, self.fonts, text="REMASTERED · PC PORT", bg=SIDEBAR_BG, fg=ACCENT,
                    weight="semibold", size=10).pack(anchor="w")
 
-        tk.Frame(sidebar, bg=BORDER, height=1).pack(fill="x", padx=16, pady=(2, 12))
+        tk.Frame(sidebar, bg=BORDER, height=1).pack(fill="x", padx=16, pady=(2, 10))
 
         nav_items = (
             ("overview", "home", self.t("nav_overview")),
             ("graphics", "gfx", self.t("nav_graphics")),
             ("lighting", "sun", self.t("nav_lighting")),
+            ("options", "opts", self.t("nav_options")),
             ("optimizations", "bolt", self.t("nav_optimizations")),
             ("controls", "pad", self.t("nav_controls")),
             ("files", "folders", self.t("nav_files")),
@@ -5087,23 +5534,23 @@ class Launcher(tk.Tk):
             item_lbl.bind("<Leave>", lambda _e, tid=tab_id: self._set_nav_hover(tid, False))
             item_lbl.bind("<ButtonRelease-1>", lambda _e, tid=tab_id: self._switch_tab(tid))
 
-        # Bottom sidebar utility card (Languages + Log + Version)
+        # Bottom sidebar utility card (Languages + Version)
         side_bottom = tk.Frame(sidebar, bg=SIDEBAR_BG)
-        side_bottom.pack(side="bottom", fill="x", padx=16, pady=16)
-        tk.Frame(side_bottom, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
+        side_bottom.pack(side="bottom", fill="x", padx=16, pady=14)
+        tk.Frame(side_bottom, bg=BORDER, height=1).pack(fill="x", pady=(0, 10))
 
         CrispLabel(side_bottom, self.fonts, text=self.t("ui_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
         ui_box = ttk.Combobox(side_bottom, textvariable=self.ui_language, values=list(self.ui_labels),
-                              state="readonly", width=24)
+                              state="readonly", width=22)
         ui_box.pack(fill="x", pady=(0, 8))
         ui_box.bind("<<ComboboxSelected>>", lambda _: (ui_box.selection_clear(), self.change_language()))
 
         CrispLabel(side_bottom, self.fonts, text=self.t("system_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
         sys_box = ttk.Combobox(side_bottom, textvariable=self.system_language, values=list(self.system_labels),
-                               state="readonly", width=24)
-        sys_box.pack(fill="x", pady=(0, 10))
+                               state="readonly", width=22)
+        sys_box.pack(fill="x", pady=(0, 8))
         sys_box.bind("<<ComboboxSelected>>", lambda _: (sys_box.selection_clear(), self.save()))
 
         ver_tup = updater.installed_version(ROOT)
@@ -5122,7 +5569,7 @@ class Launcher(tk.Tk):
         if not self.fonts.pil:
             self.hero_label.configure(
                 text="THE LAST OF US · REMASTERED", bg=CARD_BG, fg=ACCENT,
-                font=("Segoe UI Bold", 15), pady=24
+                font=self.fonts.tk_font(15, "bold"), pady=24
             )
 
         self.content_canvas = tk.Canvas(main_wrap, bg=BG, highlightthickness=0, bd=0)
@@ -5142,10 +5589,10 @@ class Launcher(tk.Tk):
 
         def _on_canvas_cfg(event):
             if self.content_canvas.winfo_exists():
-                self.content_canvas.itemconfigure(self._page_win, width=max(760, event.width))
+                self.content_canvas.itemconfigure(self._page_win, width=max(560, event.width))
 
         def _on_wrap_cfg(event):
-            new_w = max(760, event.width)
+            new_w = max(620, event.width)
             if abs(new_w - self._hero_w) > 10:
                 self._hero_w = new_w
                 if self._hero_resize_job is not None:
@@ -5177,22 +5624,24 @@ class Launcher(tk.Tk):
         self.bind("<Button-4>", _on_wheel)
         self.bind("<Button-5>", _on_wheel)
 
-        # Build the 6 modern tab frames once cleanly
+        # Build the 7 modern tab frames once cleanly
         self._tab_frames["overview"] = self._build_overview_tab()
         self._tab_frames["graphics"] = self._build_graphics_tab()
         self._tab_frames["lighting"] = self._build_lighting_tab()
+        self._tab_frames["options"] = self._build_options_tab()
         self._tab_frames["optimizations"] = self._build_optimizations_tab()
         self._tab_frames["controls"] = self._build_controls_tab()
         self._tab_frames["files"] = self._build_files_tab()
 
         # ---- Sticky Footer Bar ----
-        footer = tk.Frame(self, bg=SIDEBAR_BG, height=74)
+        foot_h = round(74 * min(1.38, s_ui))
+        footer = tk.Frame(self, bg=SIDEBAR_BG, height=foot_h)
         footer.grid(row=1, column=1, sticky="ew")
         footer.grid_propagate(False)
         tk.Frame(self, bg=BORDER, height=1).grid(row=1, column=1, sticky="new")
 
         footer_left = tk.Frame(footer, bg=SIDEBAR_BG)
-        footer_left.pack(side="left", fill="y", padx=24, pady=12)
+        footer_left.pack(side="left", fill="y", padx=24, pady=10)
         status_row = tk.Frame(footer_left, bg=SIDEBAR_BG)
         status_row.pack(anchor="w")
         self.status_dot = tk.Canvas(status_row, width=10, height=10, bg=SIDEBAR_BG, highlightthickness=0)
@@ -5206,7 +5655,7 @@ class Launcher(tk.Tk):
         self.footer_summary.pack(anchor="w", pady=(2, 0))
 
         footer_right = tk.Frame(footer, bg=SIDEBAR_BG)
-        footer_right.pack(side="right", fill="y", padx=22, pady=15)
+        footer_right.pack(side="right", fill="y", padx=22, pady=14)
 
         self.update_button = ModernButton(
             footer_right, self.fonts, "", self.install_update,
@@ -5239,8 +5688,11 @@ class Launcher(tk.Tk):
         lbl, icon_kind, label_text, state = self._nav_buttons[tab_id]
         active = tab_id == self.active_tab
         hover = state["hover"]
+        s_ui = max(0.85, min(1.42, self.fonts.scale))
         if self.fonts.pil:
-            img = self.fonts.sidebar_item_photo(226, 42, icon_kind, label_text, active, hover, SIDEBAR_BG)
+            nav_w = round(226 * s_ui)
+            nav_h = round(42 * min(1.36, s_ui))
+            img = self.fonts.sidebar_item_photo(nav_w, nav_h, icon_kind, label_text, active, hover, SIDEBAR_BG)
             lbl._nav_img = img
             lbl.configure(image=img, text="")
         else:
@@ -5248,7 +5700,7 @@ class Launcher(tk.Tk):
                 image="", text=f"  {label_text}", anchor="w", padx=12, pady=9,
                 bg="#1a2232" if active else ("#141925" if hover else SIDEBAR_BG),
                 fg=ACCENT if active else (TEXT if hover else MUTED),
-                font=("Segoe UI Semibold" if active else "Segoe UI", 10),
+                font=self.fonts.tk_font(10, "semibold" if active else "regular"),
             )
 
     def _switch_tab(self, tab_id):
@@ -5283,7 +5735,7 @@ class Launcher(tk.Tk):
         texts = INFO_TEXT.get(self.language, INFO_TEXT["en"])
         fork_texts = FORK_I18N.get(self.language, FORK_I18N["en"])
         text = fork_texts.get(key) or texts.get(key) or INFO_TEXT["en"].get(key) or FORK_I18N["en"].get(key)
-        icon = tk.Label(parent, text="ⓘ", bg=bg, fg=MUTED, font=("Segoe UI", 10), cursor="question_arrow")
+        icon = tk.Label(parent, text="ⓘ", bg=bg, fg=MUTED, font=self.fonts.tk_font(10), cursor="question_arrow")
         if not text:
             return icon
         tip = {}
@@ -5292,8 +5744,9 @@ class Launcher(tk.Tk):
             window = tk.Toplevel(self)
             window.wm_overrideredirect(True)
             window.attributes("-topmost", True)
-            tk.Label(window, text=text, bg=CARD_ALT, fg=TEXT, font=("Segoe UI", 9), justify="left",
-                     wraplength=340, padx=12, pady=8, highlightbackground=ACCENT, highlightthickness=1).pack()
+            tk.Label(window, text=text, bg=CARD_ALT, fg=TEXT, font=self.fonts.tk_font(9), justify="left",
+                     wraplength=self.fonts.scaled(340, 1.4), padx=12, pady=8,
+                     highlightbackground=ACCENT, highlightthickness=1).pack()
             window.update_idletasks()
             x = min(self.winfo_screenwidth() - 360, icon.winfo_rootx() + icon.winfo_width() + 8)
             y = icon.winfo_rooty() - 4
@@ -5368,7 +5821,7 @@ class Launcher(tk.Tk):
         if not (hasattr(self, "hero_label") and self.hero_label.winfo_exists() and self.fonts.pil):
             return
         game = game_folder(self.folders)
-        if not any((game / p).is_file() for p in ART):
+        if not any((find_ci(game, *Path(p).parts) or game / p).is_file() for p in ART):
             game = discover_game_folder(self.folders, require_eboot=False) or game
         ok_install = not self.ready_message
         ok_upd = game_has_update(self.folders)
@@ -5378,8 +5831,9 @@ class Launcher(tk.Tk):
         col = OK if (ok_install and ok_upd) else (ACCENT if ok_install else ERROR)
         tier_lbl = self.t("hw_tier_" + self.hw_profile["tier"])
         hw_badge = f"{self.hw_profile['gpu']} · {tier_lbl}"
+        hero_h = round(166 * min(1.28, max(0.90, self.fonts.scale)))
         self._hero_img = self.fonts.hero_banner_photo(
-            self._hero_w, 166, game, "REMASTERED · PC PORT", self._pipeline_summary(),
+            self._hero_w, hero_h, game, "REMASTERED · PC PORT", self._pipeline_summary(),
             hw_badge=hw_badge, status_badge=badge, status_color=col
         )
         self.hero_label.configure(image=self._hero_img)
@@ -5398,6 +5852,181 @@ class Launcher(tk.Tk):
             self.hw_rec_lbl.set_text(f"{tier_txt} · {summary}")
         self._update_hero_art()
 
+    def _write_switches_file(self):
+        SWITCHES.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            **self.switches(),
+            "ui_language": self.language,
+            "ui_font_scale": int(self.ui_font_scale.get()) if hasattr(self, "ui_font_scale") else int(getattr(self, "ui_font_scale_val", 100)),
+            "auto_update_check": bool(self.auto_update_check.get()) if hasattr(self, "auto_update_check") else read_auto_update_check(),
+            "folders": self.folders,
+            "overrides": self.overrides,
+            "auto_hardware_configured": True,
+            "auto_hardware_tier": self.hw_profile["tier"],
+        }
+        SWITCHES.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    def _find_matching_update_in_container(self, raw_root, game_dir):
+        """When selecting a parent folder containing both base & update, locates the update sibling cleanly."""
+        root = Path(raw_root)
+        cand_dirs = []
+        try:
+            if root.is_dir():
+                for child in sorted(root.iterdir()):
+                    if child.is_dir() and child.resolve() != Path(game_dir).resolve():
+                        cand_dirs.append(child)
+        except OSError:
+            return None
+        for cand in cand_dirs:
+            upd = resolve_update_folder(cand)
+            if upd is not None and upd.resolve() != Path(game_dir).resolve():
+                ok, _ = check_update_folder(upd, game_dir)
+                if ok is not None:
+                    return ok
+        return None
+
+    def _apply_selected_folder(self, key, raw_value):
+        """Resolves, validates, persists and activates a chosen folder path without failing on subfolders/case."""
+        value = (raw_value or "").strip()
+        if value:
+            if key == "game":
+                resolved = resolve_game_folder(value)
+                if resolved is None:
+                    return False, self.t("no_eboot_smart"), ""
+                orig = value
+                value = str(resolved)
+                if not self.folders.get("update") and not game_has_update({"game": value}):
+                    matched_upd = self._find_matching_update_in_container(orig, resolved)
+                    if matched_upd is not None:
+                        self.folders["update"] = str(matched_upd)
+            elif key == "update":
+                upd = resolve_update_folder(value)
+                checked, err = check_update_folder(upd or value, game_folder(self.folders))
+                if checked is None:
+                    ekey, *ev = err
+                    return False, self.t(ekey).format(*ev), ""
+                value = str(checked)
+        if value:
+            self.folders[key] = value
+        else:
+            self.folders.pop(key, None)
+        self._write_switches_file()
+        if not getattr(self, "saving_blocked", False):
+            self.save()
+        if key in ("game", "update"):
+            gdir = game_folder(self.folders)
+            has_art = any((find_ci(gdir, *Path(p).parts) or gdir / p).is_file() for p in ART)
+            art_dir = gdir if has_art else (discover_game_folder(self.folders, require_eboot=False) or gdir)
+            self.art = load_art(self.WIDTH, self.HEIGHT, art_dir)
+            self.set_icon()
+            self.ready_message = self.check_install()
+            msg_key = "game_selected_ok" if key == "game" else "update_selected_ok"
+            shown_path = value or str(FOLDERS[key][1])
+            msg = self.t(msg_key).format(shown_path)
+            self._flash_status(msg)
+            return True, msg, value
+        return True, "", value
+
+    def _browse_folder_and_apply(self, key, default_path, parent=None, rebuild=True):
+        """Opens native folder picker rooted at an existing ancestor and persists/rebuilds immediately."""
+        cur = self.folders.get(key) or str(default_path)
+        chosen = filedialog.askdirectory(parent=parent or self, initialdir=str(_existing_dir(cur)))
+        if not chosen:
+            return False, ""
+        ok, msg, resolved = self._apply_selected_folder(key, str(Path(chosen)))
+        if not ok:
+            messagebox.showerror(self.title(), msg, parent=parent or self)
+            return False, msg
+        if rebuild and key in ("game", "update"):
+            self.build()
+        return True, resolved
+
+    def _refresh_all_cache_labels(self):
+        cache_dir = self.folders.get("cache") or USER / "cache"
+        st = cache_stats(cache_dir)
+        short_txt = self.t("cache_files_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+        full_txt = self.t("cache_dirs_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+        if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
+            self.stat_cache_val.set_text(short_txt, fg=INFO if st["files"] else MUTED)
+        for attr in ("_overview_cache_status", "_tab_cache_status"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.set_text(full_txt, fg=MUTED)
+
+    def _build_cache_controls(self, body, start_row=0, track_attr="_tab_cache_status"):
+        """Shared shader cache warmup & maintenance controls (reused cleanly across Overview & Optimizations)."""
+        self._row_toggle(body, start_row, self.t("background_shaders"), self.background_shaders, "background_shaders")
+        cache_dir = self.folders.get("cache") or str(USER / "cache")
+        stats = cache_stats(cache_dir)
+        cache_txt = self.t("cache_dirs_fmt").format(**stats) if stats["files"] else self.t("cache_empty_short")
+        status_lbl = CrispLabel(body, self.fonts, text=cache_txt, bg=CARD_BG, fg=MUTED, size=11, wrap=700)
+        status_lbl.grid(row=start_row + 1, column=0, columnspan=2, sticky="w", pady=(6, 8))
+        setattr(self, track_attr, status_lbl)
+
+        c_btns = tk.Frame(body, bg=CARD_BG)
+        c_btns.grid(row=start_row + 2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        pre_busy = [False]
+
+        def set_lbl(text, fg=MUTED):
+            for attr in ("_overview_cache_status", "_tab_cache_status"):
+                lbl = getattr(self, attr, None)
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.set_text(text, fg=fg)
+
+        def run_inline_precompile():
+            if game_running():
+                set_lbl(self.t("precompile_running"), fg=ERROR)
+                return
+            if pre_busy[0]:
+                return
+            pre_busy[0] = True
+            set_lbl(self.t("precompile_working"), fg=ACCENT)
+            cdir = self.folders.get("cache") or str(USER / "cache")
+            gdir = self.folders.get("game") or str(GAME)
+            res = self.resolution_labels.get(self.resolution.get(), "1920x1080")
+
+            def done(ok, info):
+                pre_busy[0] = False
+                if not self.winfo_exists():
+                    return
+                if ok:
+                    self._refresh_all_cache_labels()
+                    set_lbl(self.t("precompile_done").format(**info), fg=OK)
+                else:
+                    set_lbl(self.t("precompile_failed"), fg=ERROR)
+
+            def worker():
+                try:
+                    ok, info = run_precompile_cache(cdir, game_dir=gdir, resolution=res)
+                except Exception as exc:
+                    ok, info = False, {"error": str(exc)}
+                self.after(0, lambda: done(ok, info))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def run_inline_clear():
+            if game_running():
+                set_lbl(self.t("clear_running"), fg=ERROR)
+                return
+            cdir = self.folders.get("cache") or str(USER / "cache")
+            entries = cache_entries(cdir)
+            if not entries:
+                set_lbl(self.t("clear_empty"), fg=MUTED)
+                return
+            if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=self):
+                return
+            ok = recycle(entries)
+            self._refresh_all_cache_labels()
+            set_lbl(self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
+
+        ModernButton(c_btns, self.fonts, self.t("precompile_cache"), run_inline_precompile,
+                     width=230, height=38, bg=ACCENT, fg="#0b0d12", active_fg="#0b0d12",
+                     border=ACCENT_HOT, outer_bg=CARD_BG, weight="bold", size=12
+                     ).pack(side="left", padx=(0, 10))
+        ModernButton(c_btns, self.fonts, self.t("clear_cache"), run_inline_clear,
+                     width=155, height=38, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+                     ).pack(side="left")
+
     def _build_overview_tab(self):
         frame = tk.Frame(self.page_host, bg=BG)
         frame.columnconfigure((0, 1), weight=1)
@@ -5408,7 +6037,7 @@ class Launcher(tk.Tk):
         stats_row.columnconfigure((0, 1, 2, 3), weight=1, uniform="stat")
 
         game = game_folder(self.folders)
-        eboot_ok = (game / "eboot.bin").is_file()
+        eboot_ok = eboot_path(game) is not None
         upd_ok = game_has_update(self.folders) if eboot_ok else False
         game_val = self.t("game_ok_short") if upd_ok else (self.t("game_warn_short") if eboot_ok else self.t("game_missing_short"))
         game_col = OK if upd_ok else (ACCENT if eboot_ok else ERROR)
@@ -5422,7 +6051,7 @@ class Launcher(tk.Tk):
         hw_val = f"{hw['gpu']}\n{hw['cpus']} CPU · {hw['ram_gb']} GB RAM"
 
         cards_meta = [
-            (self.t("stat_game"), game_val, game_col, None),
+            (self.t("stat_game"), game_val, game_col, "stat_game_val"),
             (self.t("stat_pipeline"), "", ACCENT_HOT, "stat_pipeline_val"),
             (self.t("stat_cache"), cache_val, INFO if cstats["files"] else MUTED, "stat_cache_val"),
             (self.t("stat_hardware"), hw_val, TEXT, "stat_hw_val"),
@@ -5438,9 +6067,39 @@ class Launcher(tk.Tk):
             if attr:
                 setattr(self, attr, lbl)
 
+        # ---- Game Folder & Update Location Card (Front-and-Center on Inicio) ----
+        game_card, game_body = self._make_card(frame, self.t("card_overview_game"),
+                                               subtitle=self.t("overview_game_hint").format(game))
+        game_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        game_body.columnconfigure(0, weight=1)
+        g_status_txt = (
+            self.t("game_update_found") if upd_ok
+            else (self.t("game_update_missing") if eboot_ok else self.t("no_eboot_smart"))
+        )
+        g_status_col = OK if upd_ok else (ACCENT if eboot_ok else ERROR)
+        CrispLabel(game_body, self.fonts, text=g_status_txt, bg=CARD_BG, fg=g_status_col,
+                   weight="semibold", size=11, wrap=760).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        g_btns = tk.Frame(game_body, bg=CARD_BG)
+        g_btns.grid(row=1, column=0, columnspan=2, sticky="w")
+        ModernButton(
+            g_btns, self.fonts, self.t("choose_game_btn"),
+            lambda: self._browse_folder_and_apply("game", GAME),
+            width=220, height=36, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
+        ).pack(side="left", padx=(0, 10))
+        ModernButton(
+            g_btns, self.fonts, self.t("choose_update_btn"),
+            lambda: self._browse_folder_and_apply("update", game.parent / (game.name + "-patch")),
+            width=190, height=36, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+        ).pack(side="left")
+
+        # ---- Shader Cache Precompilation Card RIGHT ON INICIO ----
+        sh_card, sh_body = self._make_card(frame, self.t("card_cache"), subtitle=self.t("overview_cache_subtitle"))
+        sh_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        self._build_cache_controls(sh_body, start_row=0, track_attr="_overview_cache_status")
+
         # ---- Automatic Hardware Detection & Optimal Config Card ----
         hw_card, hw_body = self._make_card(frame, self.t("card_hardware"), subtitle=self.t("hw_auto_desc"))
-        hw_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        hw_card.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 14))
         hw_body.columnconfigure(0, weight=1)
         info_col = tk.Frame(hw_body, bg=CARD_BG)
         info_col.grid(row=0, column=0, sticky="w")
@@ -5454,7 +6113,7 @@ class Launcher(tk.Tk):
 
         # ---- Quick Essentials Card ----
         q_card, q_body = self._make_card(frame, self.t("card_quick"))
-        q_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        q_card.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self._row_combo(q_body, 0, self.t("display"), self.display, list(self.display_labels))
         self._row_combo(q_body, 1, self.t("resolution"), self.resolution, list(self.resolution_labels))
         self._row_combo(q_body, 2, self.t("fps"), self.fps, self.fps_choices)
@@ -5464,7 +6123,6 @@ class Launcher(tk.Tk):
         self._row_combo(q_body, 6, self.t("frame_gen_mode"), self.frame_gen_mode,
                         list(self.fg_mode_labels), "frame_gen_mode")
         self._row_combo(q_body, 7, self.t("vsync"), self.vsync, list(self.vsync_labels), "vsync")
-        self._row_toggle(q_body, 8, self.t("show_fps"), self.show_fps)
         return frame
 
     def apply_hardware_config(self):
@@ -5541,7 +6199,6 @@ class Launcher(tk.Tk):
         self._row_combo(b1, 3, self.t("vsync"), self.vsync, list(self.vsync_labels), "vsync")
         self._row_combo(b1, 4, self.t("frames_queued"), self.frames_queued, list(self.fq_labels))
         self._row_combo(b1, 5, self.t("live_resolution"), self.live_resolution, list(self.lr_labels))
-        self._row_toggle(b1, 6, self.t("show_fps"), self.show_fps)
 
         c2, b2 = self._make_card(frame, self.t("card_upscaling"))
         c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
@@ -5617,86 +6274,94 @@ class Launcher(tk.Tk):
                      ).pack(side="left")
         return frame
 
+    def _build_options_tab(self):
+        """Global launcher UI options (font size, language, auto-updater) + in-game overlay & monitoring."""
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        # ---- 1. Launcher Font Size & Languages ----
+        c1, b1 = self._make_card(frame, self.t("card_ui_options"), subtitle=self.t("ui_font_note"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self._row_slider(b1, 0, self.t("ui_font_scale"), self.ui_font_scale, 85, 150, step=5, suffix="%",
+                         command=self._on_ui_font_scale_changed)
+        self._row_combo(b1, 1, self.t("ui_language"), self.ui_language, list(self.ui_labels),
+                        command=self.change_language)
+        self._row_combo(b1, 2, self.t("system_language"), self.system_language, list(self.system_labels))
+
+        # ---- 2. GitHub Auto-Update Check ----
+        c_upd, b_upd = self._make_card(frame, self.t("card_updates"), subtitle=self.t("updates_desc"))
+        c_upd.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        self._row_toggle(b_upd, 0, self.t("auto_update_check"), self.auto_update_check)
+        ver_tup = updater.installed_version(ROOT)
+        default_upd_txt = (
+            f"{self.t('version_label')}: v{updater.version_text(ver_tup)}" if ver_tup
+            else f"{self.t('version_label')}: dev-source"
+        )
+        upd_txt = self.update_status_text or default_upd_txt
+        upd_col = self.update_status_color if self.update_status_text else MUTED
+        self._updates_status_lbl = CrispLabel(b_upd, self.fonts, text=upd_txt, bg=CARD_BG, fg=upd_col, size=11, wrap=700)
+        self._updates_status_lbl.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 8))
+        u_btns = tk.Frame(b_upd, bg=CARD_BG)
+        u_btns.grid(row=2, column=0, columnspan=2, sticky="w")
+        ModernButton(
+            u_btns, self.fonts, self.t("check_updates_btn"),
+            lambda: self.check_updates(manual=True, prompt_user=True),
+            width=220, height=36, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
+        ).pack(side="left", padx=(0, 10))
+        if self.update_release:
+            ver_new = updater.version_text(self.update_release["version"])
+            ModernButton(
+                u_btns, self.fonts, self.t("update_button").format(ver_new),
+                self.install_update,
+                width=200, height=36, bg=ACCENT, fg="#0b0d12", active_fg="#0b0d12",
+                border=ACCENT_HOT, outer_bg=CARD_BG, weight="bold", size=11
+            ).pack(side="left")
+
+        # ---- 3. Performance Monitoring & Telemetry Toggles ----
+        c2, b2 = self._make_card(frame, self.t("card_monitoring"))
+        c2.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        self._row_toggle(b2, 0, self.t("show_fps"), self.show_fps)
+        self._row_toggle(b2, 1, self.t("profile"), self.profile, "profile")
+        ModernButton(
+            b2, self.fonts, self.t("log"), self.open_log,
+            width=150, height=34, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+        ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+        # ---- 4. Overlay Style & Layout ----
+        c3, b3 = self._make_card(frame, self.t("card_overlay"))
+        c3.grid(row=3, column=0, sticky="ew", pady=(0, 14))
+        self._row_slider(b3, 0, self.t("ov_scale"), self.overlay_scale, 75, 200, step=5, suffix="%")
+        self._row_slider(b3, 1, self.t("ov_opacity"), self.overlay_opacity, 0, 100, step=5, suffix="%")
+        self._row_combo(b3, 2, self.t("ov_corner"), self.overlay_corner, list(self.ov_corner_labels))
+        self._row_combo(b3, 3, self.t("ov_layout"), self.overlay_layout, list(self.ov_layout_labels))
+
+        # ---- 5. Overlay Metrics ----
+        c4, b4 = self._make_card(frame, self.t("card_overlay_items"))
+        c4.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        b4.columnconfigure((0, 1), weight=1)
+        ov_label_keys = {
+            "overlay_fps": "ov_fps", "overlay_frametime": "ov_frametime", "overlay_upscaler": "ov_upscaler",
+            "overlay_gpu": "ov_gpu", "overlay_cpu": "ov_cpu", "overlay_ram": "ov_ram", "overlay_vram": "ov_vram",
+        }
+        for i, key in enumerate(OVERLAY_KEYS):
+            tog = ModernToggle(b4, self.fonts, self.t(ov_label_keys[key]), self.overlay_vars[key],
+                               command=self.save, bg=CARD_BG, wrap=240)
+            tog.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 14, 0), pady=4)
+        return frame
+
     def _build_optimizations_tab(self):
         frame = tk.Frame(self.page_host, bg=BG)
         frame.columnconfigure(0, weight=1)
 
         c1, b1 = self._make_card(frame, self.t("card_cache"))
         c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        self._row_toggle(b1, 0, self.t("background_shaders"), self.background_shaders, "background_shaders")
-        cache_dir = self.folders.get("cache") or str(USER / "cache")
-        stats = cache_stats(cache_dir)
-        cache_txt = self.t("cache_dirs_fmt").format(**stats) if stats["files"] else self.t("cache_empty_short")
-        self._tab_cache_status = CrispLabel(b1, self.fonts, text=cache_txt, bg=CARD_BG, fg=MUTED, size=11, wrap=700)
-        self._tab_cache_status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 8))
-
-        c_btns = tk.Frame(b1, bg=CARD_BG)
-        c_btns.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        pre_busy = [False]
-
-        def run_inline_precompile():
-            if game_running():
-                self._tab_cache_status.set_text(self.t("precompile_running"), fg=ERROR)
-                return
-            if pre_busy[0]:
-                return
-            pre_busy[0] = True
-            self._tab_cache_status.set_text(self.t("precompile_working"), fg=ACCENT)
-            cdir = self.folders.get("cache") or str(USER / "cache")
-            gdir = self.folders.get("game") or str(GAME)
-            res = self.resolution_labels.get(self.resolution.get(), "1920x1080")
-
-            def done(ok, info):
-                pre_busy[0] = False
-                if not self.winfo_exists():
-                    return
-                if ok:
-                    self._tab_cache_status.set_text(self.t("precompile_done").format(**info), fg=OK)
-                    st = cache_stats(cdir)
-                    if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
-                        txt = self.t("cache_files_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
-                        self.stat_cache_val.set_text(txt)
-                else:
-                    self._tab_cache_status.set_text(self.t("precompile_failed"), fg=ERROR)
-
-            def worker():
-                try:
-                    ok, info = run_precompile_cache(cdir, game_dir=gdir, resolution=res)
-                except Exception as exc:
-                    ok, info = False, {"error": str(exc)}
-                self.after(0, lambda: done(ok, info))
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def run_inline_clear():
-            if game_running():
-                self._tab_cache_status.set_text(self.t("clear_running"), fg=ERROR)
-                return
-            cdir = self.folders.get("cache") or str(USER / "cache")
-            entries = cache_entries(cdir)
-            if not entries:
-                self._tab_cache_status.set_text(self.t("clear_empty"), fg=MUTED)
-                return
-            if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=self):
-                return
-            ok = recycle(entries)
-            self._tab_cache_status.set_text(self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
-            if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
-                self.stat_cache_val.set_text(self.t("cache_empty_short") if ok else "Error")
-
-        ModernButton(c_btns, self.fonts, self.t("precompile_cache"), run_inline_precompile,
-                     width=210, height=36, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
-                     ).pack(side="left", padx=(0, 10))
-        ModernButton(c_btns, self.fonts, self.t("clear_cache"), run_inline_clear,
-                     width=155, height=36, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
-                     ).pack(side="left")
+        self._build_cache_controls(b1, start_row=0, track_attr="_tab_cache_status")
 
         c2, b2 = self._make_card(frame, self.t("card_runtime"))
         c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
         self._row_toggle(b2, 0, self.t("job_sleep"), self.job_sleep, "job_sleep")
         self._row_toggle(b2, 1, self.t("stale_readback"), self.stale_readback, "stale_readback_info")
         self._row_toggle(b2, 2, self.t("deferred_readback"), self.deferred_readback, "deferred_readback_info")
-        self._row_toggle(b2, 3, self.t("profile"), self.profile, "profile")
 
         hw = self.hw_profile
         hw_note = self.t("hw_tuning_note").format(hw["gpu"], hw["os"])
@@ -5728,27 +6393,8 @@ class Launcher(tk.Tk):
         frame = tk.Frame(self.page_host, bg=BG)
         frame.columnconfigure(0, weight=1)
 
-        c1, b1 = self._make_card(frame, self.t("card_overlay"))
-        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        self._row_slider(b1, 0, self.t("ov_scale"), self.overlay_scale, 75, 200, step=5, suffix="%")
-        self._row_slider(b1, 1, self.t("ov_opacity"), self.overlay_opacity, 0, 100, step=5, suffix="%")
-        self._row_combo(b1, 2, self.t("ov_corner"), self.overlay_corner, list(self.ov_corner_labels))
-        self._row_combo(b1, 3, self.t("ov_layout"), self.overlay_layout, list(self.ov_layout_labels))
-
-        c2, b2 = self._make_card(frame, self.t("card_overlay_items"))
-        c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
-        b2.columnconfigure((0, 1), weight=1)
-        ov_label_keys = {
-            "overlay_fps": "ov_fps", "overlay_frametime": "ov_frametime", "overlay_upscaler": "ov_upscaler",
-            "overlay_gpu": "ov_gpu", "overlay_cpu": "ov_cpu", "overlay_ram": "ov_ram", "overlay_vram": "ov_vram",
-        }
-        for i, key in enumerate(OVERLAY_KEYS):
-            tog = ModernToggle(b2, self.fonts, self.t(ov_label_keys[key]), self.overlay_vars[key],
-                               command=self.save, bg=CARD_BG, wrap=240)
-            tog.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 14, 0), pady=4)
-
         c3, b3 = self._make_card(frame, self.t("card_controls"), subtitle=self.t("controls_card_hint"))
-        c3.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        c3.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         self._row_toggle(b3, 0, self.t("aim_assist"), self.aim_assist)
         self._row_toggle(b3, 1, self.t("flashlight_fix"), self.flashlight_fix)
         self._row_toggle(b3, 2, self.t("vibration"), self.vibration)
@@ -5796,14 +6442,17 @@ class Launcher(tk.Tk):
     def style(self):
         style = ttk.Style(self)
         style.theme_use("clam")
+        cmb_font = self.fonts.tk_font(10)
+        self.option_add("*Font", cmb_font)
         style.configure("TCombobox", fieldbackground=CARD_ALT, background=BORDER, foreground=TEXT,
                         arrowcolor=ACCENT, bordercolor=BORDER, lightcolor=CARD_ALT, darkcolor=CARD_ALT,
-                        selectbackground=CARD_ALT, selectforeground=TEXT, padding=5)
+                        selectbackground=CARD_ALT, selectforeground=TEXT, padding=5, font=cmb_font)
         style.map("TCombobox", fieldbackground=[("readonly", CARD_ALT)], foreground=[("readonly", TEXT)],
                   selectbackground=[("readonly", CARD_ALT)], selectforeground=[("readonly", TEXT)],
                   bordercolor=[("focus", ACCENT), ("hover", "#3b4760")])
         style.configure("TNotebook", background=BG, borderwidth=0)
-        style.configure("TNotebook.Tab", background=CARD_BG, foreground=MUTED, padding=(14, 6), borderwidth=0)
+        style.configure("TNotebook.Tab", background=CARD_BG, foreground=MUTED, padding=(14, 6),
+                        borderwidth=0, font=cmb_font)
         style.map("TNotebook.Tab", background=[("selected", CARD_ALT)], foreground=[("selected", ACCENT)])
         style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=SIDEBAR_BG, arrowcolor=MUTED,
                         bordercolor=SIDEBAR_BG, relief="flat")
@@ -5812,6 +6461,7 @@ class Launcher(tk.Tk):
         style.map("Dark.Vertical.TScrollbar", background=[("active", ACCENT)])
         self.option_add("*TCombobox*Listbox.background", CARD_ALT)
         self.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.option_add("*TCombobox*Listbox.font", cmb_font)
         self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
         self.option_add("*TCombobox*Listbox.selectForeground", BG)
 
@@ -5828,7 +6478,7 @@ class Launcher(tk.Tk):
 
     def check_install(self):
         game = game_folder(self.folders)
-        if not (game / "eboot.bin").is_file():
+        if eboot_path(game) is None:
             return self.t("no_game").format(game)
         if not (ROOT / "gow3_pc/out" / ("gow3-probe.exe" if sys.platform == "win32" else "gow3-probe")).is_file():
             return self.t("no_exe")
@@ -5896,10 +6546,7 @@ class Launcher(tk.Tk):
         for key in OVERLAY_KEYS:
             ini_updates[key] = int(self.overlay_vars[key].get())
         write_ini(ini_updates)
-        SWITCHES.write_text(json.dumps({**self.switches(), "ui_language": self.language, "folders": self.folders,
-                                        "overrides": self.overrides, "auto_hardware_configured": True,
-                                        "auto_hardware_tier": self.hw_profile["tier"]},
-                                       indent=2) + "\n", encoding="utf-8")
+        self._write_switches_file()
         self._update_live_summaries()
 
     def refresh(self):
@@ -5968,29 +6615,79 @@ class Launcher(tk.Tk):
         key, *values = self.update_note
         return self.t(key).format(*values)
 
-    def check_updates(self):
+    def _set_update_status_ui(self, text, color=MUTED):
+        self.update_status_text = text
+        self.update_status_color = color
+        lbl = getattr(self, "_updates_status_lbl", None)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.set_text(text, fg=color)
+
+    def check_updates(self, manual=False, prompt_user=False):
         current = updater.installed_version(ROOT)
-        if current is None or self.update_busy or updater.managed():
+        if not manual and (current is None or not self.auto_update_check.get()):
             return
+        if self.update_busy or self._check_updates_busy or updater.managed():
+            return
+        self._check_updates_busy = True
+        if manual:
+            self._set_update_status_ui(self.t("update_checking"), ACCENT)
+        base_ver = current if current is not None else (0, 0, 0)
         result = []
 
         def work():
             try:
-                result.append(updater.latest_release(current))
-            except Exception:
-                result.append(None)
+                result.append(("ok", updater.latest_release(base_ver)))
+            except Exception as exc:
+                result.append(("err", str(exc) or exc.__class__.__name__))
 
         def done():
-            if not result:
-                self.after(250, done)
+            if not self.winfo_exists():
+                self._check_updates_busy = False
                 return
-            if result[0] and not self.update_busy:
-                self.update_release = result[0]
-                self.update_note = ("update_available", updater.version_text(result[0]["version"]))
-                self.sync_update_button()
-                self.show_state(self.process is not None and self.process.poll() is None)
+            if not result:
+                self.after(200, done)
+                return
+            self._check_updates_busy = False
+            kind, payload = result[0]
+            if kind == "err":
+                err_txt = self.t("update_check_err").format(payload)
+                self._set_update_status_ui(err_txt, ERROR if manual else MUTED)
+                if manual:
+                    messagebox.showerror(self.title(), err_txt, parent=self)
+                return
+            release = payload
+            if release and not self.update_busy:
+                new_ver = updater.version_text(release["version"])
+                size_mb = max(1, round(release["size"] / 1e6))
+                self.update_release = release
+                if current is not None:
+                    self.update_note = ("update_available", new_ver)
+                    self.sync_update_button()
+                    self.show_state(self.process is not None and self.process.poll() is None)
+                    self._set_update_status_ui(self.t("update_ready_fmt").format(new_ver, size_mb), ACCENT_HOT)
+                    should_prompt = manual or (prompt_user and not self._update_prompted)
+                    if should_prompt:
+                        self._update_prompted = True
+                        cur_ver = updater.version_text(current)
+                        notes = (release.get("notes") or "").strip()
+                        snippet = ("\n".join(notes.splitlines()[:4]) + "\n") if notes else ""
+                        msg = self.t("update_prompt_msg").format(cur_ver, new_ver, size_mb, snippet)
+                        if messagebox.askyesno(self.title(), msg, parent=self):
+                            self.install_update(skip_confirm=True)
+                else:
+                    msg = self.t("update_latest_remote").format(new_ver)
+                    self._set_update_status_ui(msg, INFO)
+                    if manual:
+                        messagebox.showinfo(self.title(), msg + f"\n\n{release['page']}", parent=self)
+            else:
+                ver_txt = updater.version_text(current) if current is not None else "dev-source"
+                msg = self.t("update_up_to_date").format(ver_txt)
+                self._set_update_status_ui(msg, OK)
+                if manual:
+                    messagebox.showinfo(self.title(), msg, parent=self)
+
         threading.Thread(target=work, daemon=True).start()
-        self.after(250, done)
+        self.after(200, done)
 
     def sync_update_button(self):
         """Shows the update button beside PLAY once a newer release was found."""
@@ -6003,7 +6700,7 @@ class Launcher(tk.Tk):
         )
         self.update_button.pack(side="left", padx=(0, 10), before=self.play_button)
 
-    def install_update(self):
+    def install_update(self, skip_confirm=False):
         release = self.update_release
         if not release or self.update_busy:
             return
@@ -6011,8 +6708,10 @@ class Launcher(tk.Tk):
             messagebox.showinfo(self.title(), self.t("update_close_game"), parent=self)
             return
         version = updater.version_text(release["version"])
-        if not messagebox.askyesno(self.title(), self.t("update_confirm").format(version, round(release["size"] / 1e6))
-                                   + f"\n\n{release['page']}", parent=self):
+        if not skip_confirm and not messagebox.askyesno(
+            self.title(), self.t("update_confirm").format(version, round(release["size"] / 1e6))
+            + f"\n\n{release['page']}", parent=self
+        ):
             return
         self.save()   # settings live in analysis/, which the update never touches
         self.update_busy = True
@@ -6065,7 +6764,7 @@ class Launcher(tk.Tk):
         self.debug_window = window = tk.Toplevel(self, bg=BG)
         window.title(self.t("debug"))
         window.geometry(f"640x640+{self.winfo_rootx() + 40}+{self.winfo_rooty() + 20}")
-        tk.Label(window, text=self.t("warn"), bg=BG, fg=ERROR, font=("Segoe UI", 10)).pack(anchor="w", padx=14, pady=(12, 8))
+        tk.Label(window, text=self.t("warn"), bg=BG, fg=ERROR, font=self.fonts.tk_font(10)).pack(anchor="w", padx=14, pady=(12, 8))
         tabs = ttk.Notebook(window)
         tabs.pack(fill="both", expand=True, padx=14)
         self.live_tab(tabs)
@@ -6074,7 +6773,7 @@ class Launcher(tk.Tk):
     def scroll_area(self, tabs, title, note):
         outer = tk.Frame(tabs, bg=PANEL)
         tabs.add(outer, text=title)
-        tk.Label(outer, text=note, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), justify="left").pack(anchor="w", padx=10, pady=(8, 4))
+        tk.Label(outer, text=note, bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), justify="left").pack(anchor="w", padx=10, pady=(8, 4))
         canvas = tk.Canvas(outer, bg=PANEL, highlightthickness=0)
         bar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         body = tk.Frame(canvas, bg=PANEL)
@@ -6095,16 +6794,16 @@ class Launcher(tk.Tk):
         return text
 
     def group(self, body, title):
-        tk.Label(body, text=self.debug_text(title), bg=PANEL, fg=ACCENT, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(8, 2))
+        tk.Label(body, text=self.debug_text(title), bg=PANEL, fg=ACCENT, font=self.fonts.tk_font(10, "semibold")).pack(anchor="w", pady=(8, 2))
 
     def option(self, body, text, variable, command):
         tk.Checkbutton(body, text=self.debug_text(text), variable=variable, command=command, bg=PANEL, fg=TEXT, selectcolor=BG,
-                       activebackground=PANEL, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                       activebackground=PANEL, activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0,
                        highlightthickness=0, anchor="w").pack(anchor="w")
 
     def reset_link(self, outer, command):
         button = tk.Button(outer, text=self.t("reset"), command=command, bg=BG, fg=TEXT, bd=0, cursor="hand2",
-                           activebackground=BG, activeforeground=ACCENT, font=("Segoe UI", 9))
+                           activebackground=BG, activeforeground=ACCENT, font=self.fonts.tk_font(9))
         button.place(relx=1.0, x=-30, y=6, anchor="ne")
 
     def live_tab(self, tabs):
@@ -6190,16 +6889,16 @@ class Launcher(tk.Tk):
         tabs.add(outer, text=self.debug_text("Controle"))
         tk.Label(outer, text=self.debug_text("Mexa no controle ou aperte as teclas e os botões do mouse configurados: "
                                              "o desenho mostra cada comando."),
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=560, justify="left").pack(anchor="w", padx=10, pady=(8, 2))
+                 bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), wraplength=560, justify="left").pack(anchor="w", padx=10, pady=(8, 2))
         view = PadView(outer)
         view.canvas.pack(padx=10, pady=(6, 0))
-        status = tk.Label(outer, bg=PANEL, fg=MUTED, font=("Segoe UI", 9))
+        status = tk.Label(outer, bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9))
         status.pack(pady=(2, 0))
 
         card = tk.Frame(outer, bg=BG, highlightthickness=1, highlightbackground="#262626")
         card.pack(fill="x", padx=10, pady=(16, 0))
         tk.Label(card, text=self.debug_text("Vibração").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
+                 font=self.fonts.tk_font(9, "semibold")).pack(anchor="w", padx=14, pady=(10, 2))
         row = tk.Frame(card, bg=BG)
         row.pack(anchor="w", fill="x", padx=12, pady=(0, 12))
         vibration = self.vibration if hasattr(self, "vibration") else tk.BooleanVar(value=read_ini().get("vibration", "1") != "0")
@@ -6217,14 +6916,14 @@ class Launcher(tk.Tk):
             tester.config(state="normal" if vibration.get() else "disabled")
 
         tk.Checkbutton(row, text=self.debug_text("Vibração do controle"), variable=vibration, command=save, bg=BG,
-                       fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10),
+                       fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=self.fonts.tk_font(10),
                        bd=0, highlightthickness=0, takefocus=0).pack(side="left")
         tester = tk.Button(row, text=self.debug_text("Testar vibração"), command=test, bg=PANEL, fg=TEXT, bd=0,
-                           cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 9),
+                           cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=self.fonts.tk_font(9),
                            padx=12, pady=3, takefocus=0, disabledforeground="#555")
         tester.pack(side="left", padx=(14, 0))
         tk.Label(row, text=self.debug_text("Vale na próxima vez que o jogo abrir."), bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(14, 0))
+                 font=self.fonts.tk_font(9)).pack(side="left", padx=(14, 0))
         tester.config(state="normal" if vibration.get() else "disabled")
 
         # Aim assist and the flashlight side by side: the tab fits in the window.
@@ -6234,14 +6933,14 @@ class Launcher(tk.Tk):
         aim_card = tk.Frame(pair, bg=BG, highlightthickness=1, highlightbackground="#262626")
         aim_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         tk.Label(aim_card, text=self.debug_text("Mira").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
+                 font=self.fonts.tk_font(9, "semibold")).pack(anchor="w", padx=14, pady=(10, 2))
         tk.Checkbutton(aim_card, text=self.debug_text("Assistência de mira"), variable=self.aim_assist,
                        command=self.save_aim_assist, bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG,
-                       activeforeground=TEXT, font=("Segoe UI", 10), bd=0, highlightthickness=0,
+                       activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0, highlightthickness=0,
                        takefocus=0).pack(anchor="w", padx=12)
         tk.Label(aim_card, text=self.debug_text("Desligada: o jogo não ajuda a mira a seguir os inimigos. "
                                                 "Vale na próxima vez que o jogo abrir."),
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=330, justify="left").pack(anchor="w", padx=14,
+                 bg=BG, fg=MUTED, font=self.fonts.tk_font(9), wraplength=330, justify="left").pack(anchor="w", padx=14,
                                                                                               pady=(0, 10))
 
         # Flashlight (flashlight_fix in tlou.ini; tools/probe_tlou.py applies the "Flashlight Does Not
@@ -6255,21 +6954,21 @@ class Launcher(tk.Tk):
         light_card = tk.Frame(pair, bg=BG, highlightthickness=1, highlightbackground="#262626")
         light_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         tk.Label(light_card, text=self.debug_text("Lanterna").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
+                 font=self.fonts.tk_font(9, "semibold")).pack(anchor="w", padx=14, pady=(10, 2))
         tk.Checkbutton(light_card, text=self.debug_text("Lanterna nunca falha"), variable=flashlight,
                        command=save_flashlight, bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG,
-                       activeforeground=TEXT, font=("Segoe UI", 10), bd=0, highlightthickness=0,
+                       activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0, highlightthickness=0,
                        takefocus=0).pack(anchor="w", padx=12)
         tk.Label(light_card, text=self.debug_text("Ligada: a lanterna não pisca nem apaga, sem precisar agitar o "
                                                   "controle. Vale na próxima vez que o jogo abrir."),
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=330, justify="left").pack(anchor="w", padx=14,
+                 bg=BG, fg=MUTED, font=self.fonts.tk_font(9), wraplength=330, justify="left").pack(anchor="w", padx=14,
                                                                                               pady=(0, 10))
 
         # DirectInput controllers (dinput in tlou.ini; the buttons and sticks in open_dinput).
         dinput_card = tk.Frame(outer, bg=BG, highlightthickness=1, highlightbackground="#262626")
         dinput_card.pack(fill="x", padx=10, pady=(10, 0))
         tk.Label(dinput_card, text=self.debug_text("Controle DirectInput").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
+                 font=self.fonts.tk_font(9, "semibold")).pack(anchor="w", padx=14, pady=(10, 2))
         dinput_row = tk.Frame(dinput_card, bg=BG)
         dinput_row.pack(anchor="w", fill="x", padx=12)
         mode = read_ini().get("dinput", "1").strip().lower()
@@ -6285,14 +6984,14 @@ class Launcher(tk.Tk):
                             ("0", "Desligado")):
             tk.Radiobutton(dinput_row, text=self.debug_text(text), variable=dinput, value=value, command=save_dinput,
                            bg=BG, fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-                           font=("Segoe UI", 10), bd=0, highlightthickness=0, takefocus=0).pack(side="left", padx=(0, 12))
+                           font=self.fonts.tk_font(10), bd=0, highlightthickness=0, takefocus=0).pack(side="left", padx=(0, 12))
         tk.Button(dinput_row, text=self.debug_text("Remapear…"), command=lambda: self.open_dinput(window), bg=PANEL,
-                  fg=TEXT, bd=0, cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 9),
+                  fg=TEXT, bd=0, cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=self.fonts.tk_font(9),
                   padx=12, pady=3, takefocus=0).pack(side="right")
         tk.Label(dinput_card, text=self.debug_text("Para controles que o jogo não reconhece. \"Todos os controles\" usa "
                                                    "este mapeamento também nos reconhecidos (sem vibração). Vale na "
                                                    "próxima vez que o jogo abrir."),
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=560, justify="left").pack(anchor="w", padx=14,
+                 bg=BG, fg=MUTED, font=self.fonts.tk_font(9), wraplength=560, justify="left").pack(anchor="w", padx=14,
                                                                                               pady=(2, 10))
 
         # Button icons (prompts in tlou.ini, gow3_settings.cpp; the in-game menu has the same choice):
@@ -6300,7 +6999,7 @@ class Launcher(tk.Tk):
         icons_card = tk.Frame(outer, bg=BG, highlightthickness=1, highlightbackground="#262626")
         icons_card.pack(fill="x", padx=10, pady=(10, 0))
         tk.Label(icons_card, text=self.debug_text("Ícones dos botões").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
+                 font=self.fonts.tk_font(9, "semibold")).pack(anchor="w", padx=14, pady=(10, 2))
         icons_row = tk.Frame(icons_card, bg=BG)
         icons_row.pack(anchor="w", padx=12)
         known_icons = ("auto", "keyboard", "playstation", "xbox", "controller")
@@ -6319,12 +7018,12 @@ class Launcher(tk.Tk):
                             ("xbox", "Xbox"), ("controller", "Do controle conectado")):
             tk.Radiobutton(icons_row, text=self.debug_text(text), variable=icons, value=value,
                            command=save_icons, bg=BG, fg=TEXT, selectcolor=PANEL,
-                           activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                           activebackground=BG, activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0,
                            highlightthickness=0, takefocus=0).pack(side="left", padx=(0, 12))
         tk.Label(icons_card, text=self.debug_text(
                      'Automático troca entre teclado e controle conforme o que você usa. "Do controle conectado" segue o '
                      'tipo do controle (letras da Nintendo, por exemplo). Vale na próxima vez que o jogo abrir.'),
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=560, justify="left").pack(anchor="w", padx=14,
+                 bg=BG, fg=MUTED, font=self.fonts.tk_font(9), wraplength=560, justify="left").pack(anchor="w", padx=14,
                                                                                               pady=(2, 10))
 
         def shown():
@@ -6484,9 +7183,9 @@ class Launcher(tk.Tk):
         tk.Label(window, text=self.debug_text("Clique numa caixa e aperte o botão do controle, ou mova o stick. "
                                               "Esc cancela, Delete limpa. O direcional do controle é sempre o "
                                               "direcional."),
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=500, justify="left").pack(anchor="w", padx=14,
+                 bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), wraplength=500, justify="left").pack(anchor="w", padx=14,
                                                                                                 pady=(10, 4))
-        status = tk.Label(window, bg=PANEL, fg=TEXT, font=("Segoe UI", 9), wraplength=500, justify="left")
+        status = tk.Label(window, bg=PANEL, fg=TEXT, font=self.fonts.tk_font(9), wraplength=500, justify="left")
         status.pack(anchor="w", padx=14)
         live = tk.Label(window, bg=PANEL, fg=MUTED, font=("Consolas", 9), justify="left")
         live.pack(anchor="w", padx=14, pady=(2, 6))
@@ -6536,10 +7235,10 @@ class Launcher(tk.Tk):
             line = tk.Frame(parent_frame, bg=PANEL)
             line.pack(fill="x", pady=1)
             names[key] = tk.Label(line, text=self.debug_text(text), width=30, anchor="w", bg=PANEL, fg=TEXT,
-                                  font=("Segoe UI", 10))
+                                  font=self.fonts.tk_font(10))
             names[key].pack(side="left")
             boxes[key] = tk.Button(line, width=18, command=lambda: start(key), bg=BG, fg=TEXT, bd=0, cursor="hand2",
-                                   activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 9), takefocus=0)
+                                   activebackground="#222", activeforeground=ACCENT, font=self.fonts.tk_font(9), takefocus=0)
             boxes[key].pack(side="left")
 
         self.group(body, "Botões")
@@ -6749,9 +7448,9 @@ class Launcher(tk.Tk):
                 row = tk.Frame(body, bg=PANEL)
                 row.pack(anchor="w", pady=1)
                 tk.Label(row, text=self.debug_text(text), width=32, anchor="w", bg=PANEL, fg=TEXT,
-                         font=("Segoe UI", 10)).pack(side="left")
+                         font=self.fonts.tk_font(10)).pack(side="left")
                 for slot in range(CONTROL_SLOTS):
-                    box = tk.Label(row, width=26, bg=BG, fg=TEXT, font=("Segoe UI", 9), cursor="hand2", pady=2,
+                    box = tk.Label(row, width=26, bg=BG, fg=TEXT, font=self.fonts.tk_font(9), cursor="hand2", pady=2,
                                    highlightthickness=1, highlightbackground="#2c2c2c")
                     box.pack(side="left", padx=(6, 0))
                     box.bind("<ButtonPress>", lambda e, a=action, s=slot: press_box(e, a, s))
@@ -6799,15 +7498,15 @@ class Launcher(tk.Tk):
         for value, text in ((0, "Segurar a tecla"), (1, "Alternar ao apertar")):
             tk.Radiobutton(body, text=self.debug_text(text), variable=toggle, value=value, command=save, bg=PANEL,
                            fg=TEXT, selectcolor=BG, activebackground=PANEL, activeforeground=TEXT,
-                           font=("Segoe UI", 10), bd=0, highlightthickness=0, anchor="w").pack(anchor="w")
+                           font=self.fonts.tk_font(10), bd=0, highlightthickness=0, anchor="w").pack(anchor="w")
         self.group(body, "Velocidade ao andar (quanto o analógico esquerdo vai)")
         row = tk.Frame(body, bg=PANEL)
         row.pack(anchor="w")
         tk.Scale(row, from_=10, to=100, resolution=5, orient="horizontal", length=420, variable=speed,
                  showvalue=False, command=save_later, bg=PANEL, fg=TEXT, troughcolor=BG, activebackground=ACCENT,
                  highlightthickness=0, bd=0).pack(side="left")
-        tk.Label(row, textvariable=speed, width=5, anchor="e", bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(side="left")
-        tk.Label(row, text="%", bg=PANEL, fg=MUTED, font=("Segoe UI", 10)).pack(side="left")
+        tk.Label(row, textvariable=speed, width=5, anchor="e", bg=PANEL, fg=TEXT, font=self.fonts.tk_font(10)).pack(side="left")
+        tk.Label(row, text="%", bg=PANEL, fg=MUTED, font=self.fonts.tk_font(10)).pack(side="left")
         return toggle, speed, save
 
     def mouse_tab(self, tabs):
@@ -6851,11 +7550,11 @@ class Launcher(tk.Tk):
             tk.Scale(row, from_=bottom, to=top, resolution=5, orient="horizontal", length=420, variable=variable,
                      showvalue=False, command=save_later, bg=PANEL, fg=TEXT, troughcolor=BG, activebackground=ACCENT,
                      highlightthickness=0, bd=0).pack(side="left")
-            tk.Label(row, textvariable=variable, width=5, anchor="e", bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(side="left")
-            tk.Label(row, text="%", bg=PANEL, fg=MUTED, font=("Segoe UI", 10)).pack(side="left")
+            tk.Label(row, textvariable=variable, width=5, anchor="e", bg=PANEL, fg=TEXT, font=self.fonts.tk_font(10)).pack(side="left")
+            tk.Label(row, text="%", bg=PANEL, fg=MUTED, font=self.fonts.tk_font(10)).pack(side="left")
         self.option(body, "Sensibilidade própria com luneta", scope_on, save)
         tk.Label(body, text=self.debug_text("Desligada: a luneta usa a mesma sensibilidade de quando se mira."),
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
+                 bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
         tk.Frame(body, bg=PANEL, height=8).pack()
         self.option(body, "Inverter eixo vertical", invert, save)
         self.option(body, "Inverter eixo horizontal", invert_x, save)
@@ -6864,12 +7563,12 @@ class Launcher(tk.Tk):
         self.option(body, "Direção antiga de pallets e lixeiras", push_classic, save)
         tk.Label(body, text=self.debug_text("Ligada: ao empurrar, o mouse vira o objeto e a câmera o segue (como antes). "
                                             "Desligada: a câmera fica livre e o objeto vira para onde ela olha, como no Part I."),
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
+                 bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
         tk.Frame(body, bg=PANEL, height=8).pack()
         self.option(body, "Assistência de mira", self.aim_assist, self.save_aim_assist)
         tk.Label(body, text=self.debug_text("Desligada: o jogo não ajuda a mira a seguir os inimigos. "
                                             "Vale na próxima vez que o jogo abrir."),
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
+                 bg=PANEL, fg=MUTED, font=self.fonts.tk_font(9), wraplength=520, justify="left").pack(anchor="w", padx=(22, 0))
 
         def reset():
             enabled.set(True)
@@ -6901,7 +7600,7 @@ class Launcher(tk.Tk):
         window.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 90}")
         # The game may have changed them (PC SETTINGS) since the launcher started.
         self.post_off = post_effects_off(read_ini(), self.switches())
-        tk.Label(window, text=self.t("post_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+        tk.Label(window, text=self.t("post_note"), bg=BG, fg=MUTED, font=self.fonts.tk_font(9), justify="left",
                  wraplength=420).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
         window.switches = {}
         for row, name in enumerate(POST_EFFECTS, start=1):
@@ -6915,7 +7614,7 @@ class Launcher(tk.Tk):
                 self.save_post_effects()
 
             tk.Checkbutton(window, text=self.t("post_" + name), variable=variable, command=changed, bg=BG, fg=TEXT,
-                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0,
                            highlightthickness=0, anchor="w").grid(row=row, column=0, sticky="w", padx=16)
             window.switches[name] = variable    # (tests)
         tk.Frame(window, bg=BG, height=12).grid(row=len(POST_EFFECTS) + 1, column=0)
@@ -6930,18 +7629,18 @@ class Launcher(tk.Tk):
         window.title(self.t("light_options").rstrip("."))
         window.resizable(False, False)
         window.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 90}")
-        tk.Label(window, text=self.t("light_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+        tk.Label(window, text=self.t("light_note"), bg=BG, fg=MUTED, font=self.fonts.tk_font(9), justify="left",
                  wraplength=460).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
         infos = INFO_TEXT.get(self.language, INFO_TEXT["en"])
         variables = {"pro_shadows": self.pro_shadows, "volumetric_rays": self.volumetric_rays,
                      "extra_shadows": self.extra_shadows}
         for index, name in enumerate(LIGHT_OPTIONS):
             tk.Checkbutton(window, text=self.t(name), variable=variables[name], command=self.save, bg=BG, fg=TEXT,
-                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=self.fonts.tk_font(10), bd=0,
                            highlightthickness=0, anchor="w").grid(row=1 + 2 * index, column=0, sticky="w", padx=16,
                                                                   pady=(6, 0))
             tk.Label(window, text=infos.get(name) or INFO_TEXT["en"].get(name, ""), bg=BG, fg=MUTED,
-                     font=("Segoe UI", 9), justify="left", wraplength=460).grid(row=2 + 2 * index, column=0,
+                     font=self.fonts.tk_font(9), justify="left", wraplength=460).grid(row=2 + 2 * index, column=0,
                                                                                 sticky="w", padx=(40, 16))
         window.switches = variables    # (tests)
         tk.Frame(window, bg=BG, height=12).grid(row=2 + 2 * len(LIGHT_OPTIONS), column=0)
@@ -6957,7 +7656,7 @@ class Launcher(tk.Tk):
         window.columnconfigure(0, weight=1)
         for row, (key, (text, default)) in enumerate(FOLDERS.items()):
             self.folder_row(window, row, key, text, default)
-        tk.Label(window, text=self.t("folders_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+        tk.Label(window, text=self.t("folders_note"), bg=BG, fg=MUTED, font=self.fonts.tk_font(9), justify="left",
                  wraplength=640).grid(row=len(FOLDERS), column=0, columnspan=3, sticky="w", padx=16, pady=(4, 14))
 
     def folder_row(self, window, row, key, text, default, bg=BG):
@@ -6965,16 +7664,16 @@ class Launcher(tk.Tk):
         area.grid(row=row, column=0, sticky="ew", padx=0 if bg == CARD_BG else 16, pady=(10, 4))
         area.columnconfigure(0, weight=1)
         entry_bg = CARD_ALT if bg == CARD_BG else PANEL
-        tk.Label(area, text=text and self.t(text), bg=bg, fg=ACCENT, font=("Segoe UI Semibold", 9)).grid(
+        tk.Label(area, text=text and self.t(text), bg=bg, fg=ACCENT, font=self.fonts.tk_font(9, "semibold")).grid(
             row=0, column=0, sticky="w", pady=(0, 3)
         )
         shown = tk.StringVar(value=self.folders.get(key) or str(default))
         tk.Entry(area, textvariable=shown, state="readonly", readonlybackground=entry_bg, fg=TEXT, bd=0,
                  highlightthickness=1, highlightbackground=BORDER, relief="flat", width=62,
-                 font=("Segoe UI", 10)).grid(row=1, column=0, sticky="ew", ipady=5)
+                 font=self.fonts.tk_font(10)).grid(row=1, column=0, sticky="ew", ipady=5)
         btn_bar = tk.Frame(area, bg=bg)
         btn_bar.grid(row=2, column=0, sticky="w", pady=(6, 0))
-        error = tk.Label(area, bg=bg, fg=ERROR, font=("Segoe UI", 9), justify="left", wraplength=640)
+        error = tk.Label(area, bg=bg, fg=ERROR, font=self.fonts.tk_font(9), justify="left", wraplength=640)
         error.grid(row=3, column=0, sticky="w", pady=(3, 0))
 
         def sync_cache_widgets():
@@ -6984,31 +7683,31 @@ class Launcher(tk.Tk):
             if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
                 txt = self.t("cache_files_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
                 self.stat_cache_val.set_text(txt, fg=INFO if st["files"] else MUTED)
-            if hasattr(self, "_tab_cache_status") and self._tab_cache_status.winfo_exists():
-                txt = self.t("cache_dirs_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
-                self._tab_cache_status.set_text(txt, fg=MUTED)
+            for attr in ("_overview_cache_status", "_tab_cache_status"):
+                lbl = getattr(self, attr, None)
+                if lbl is not None and lbl.winfo_exists():
+                    txt = self.t("cache_dirs_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+                    lbl.set_text(txt, fg=MUTED)
 
         def change(value):
-            if key == "game" and value and not (Path(value) / "eboot.bin").is_file():
-                error.config(text=self.t("no_eboot"), fg=ERROR)
-                return
-            error.config(text="", fg=ERROR)
-            if value:
-                self.folders[key] = value
-            else:
-                self.folders.pop(key, None)
-            shown.set(value or str(default))
-            self.save()
+            ok, msg, resolved = self._apply_selected_folder(key, value)
+            if not ok:
+                error.config(text=msg, fg=ERROR)
+                return False
+            error.config(text=msg if key in ("game", "update") and value else "", fg=OK)
+            shown.set(resolved or str(default))
             sync_cache_widgets()
-            if key == "game":
+            if key in ("game", "update"):
                 if getattr(window, "game_status", None) and window.winfo_exists():
                     window.game_status()
-                self.art = load_art(self.WIDTH, self.HEIGHT, game_folder(self.folders))
-                self.set_icon()
                 self.build()
+                if self.folders_window is not None and self.folders_window.winfo_exists():
+                    self.folders_window.destroy()
+                    self.open_folders()
+            return True
 
         if key == "game":
-            status = tk.Label(area, font=("Segoe UI Semibold", 9), bg=bg, justify="left", wraplength=640)
+            status = tk.Label(area, font=self.fonts.tk_font(9, "semibold"), bg=bg, justify="left", wraplength=640)
             status.grid(row=4, column=0, sticky="w", pady=(2, 0))
 
             def game_status():
@@ -7023,9 +7722,11 @@ class Launcher(tk.Tk):
             game_status()
 
         def browse():
-            chosen = filedialog.askdirectory(parent=window.winfo_toplevel(), initialdir=shown.get())
+            chosen = filedialog.askdirectory(parent=window.winfo_toplevel(), initialdir=str(_existing_dir(shown.get())))
             if chosen:
-                change(str(Path(chosen)))
+                ok = change(str(Path(chosen)))
+                if not ok:
+                    messagebox.showerror(self.title(), error.cget("text"), parent=window.winfo_toplevel())
 
         def open_dir():
             target = Path(shown.get())
@@ -7100,7 +7801,7 @@ class Launcher(tk.Tk):
             buttons.append((self.t("precompile_cache"), precompile))
         for column, (label, command) in enumerate(buttons):
             tk.Button(btn_bar, text=label, command=command, bg=CARD_ALT, fg=TEXT, bd=0, cursor="hand2",
-                      activebackground=BORDER, activeforeground=ACCENT, font=("Segoe UI", 9),
+                      activebackground=BORDER, activeforeground=ACCENT, font=self.fonts.tk_font(9),
                       highlightthickness=1, highlightbackground=BORDER, padx=10, pady=3).grid(
                 row=0, column=column, padx=(0, 8)
             )

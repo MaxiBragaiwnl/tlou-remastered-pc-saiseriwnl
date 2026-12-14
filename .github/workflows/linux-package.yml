@@ -146,6 +146,7 @@ jobs:
             python/bin/python3 $(ls python/lib/python3.*/lib-dynload/*.so | grep -v /_crypt); } 2>&1 | grep -B20 'not found' || true)
           if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
           python/bin/python3 -c "import tkinter, PIL.Image, ssl, sqlite3, ctypes, zlib; PIL.Image.open('launcher/banner.png').verify(); print('python modules + banner ok')"
+          test -f launcher/fonts/FiraSans-Regular.ttf && test -f launcher/fonts/OFL.txt && echo "bundled fonts ok"
           echo "runtime libraries ok"
           SMOKE
           set -o pipefail

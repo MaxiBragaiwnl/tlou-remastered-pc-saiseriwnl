@@ -119,6 +119,7 @@ jobs:
           prefixes = [""] + (list(tops) if len(tops) == 1 else [])
           needed = list(updater.REQUIRED) + [
               "TLOU Launcher.exe", "TLOU Game.exe", "launcher/banner.png",
+              "launcher/fonts/FiraSans-Regular.ttf", "launcher/fonts/FiraSans-Bold.ttf",
               "gow3_pc/out/gow3-probe.exe", "gow3_pc/out/gow3-shader-precompile.exe",
               "gow3_pc/out/gow3_dlss.dll", "gow3_pc/out/nvngx_dlss.dll",
               "gow3_pc/out/nvngx_dlssg.dll", "gow3_pc/out/libxess.dll",
@@ -145,11 +146,14 @@ jobs:
           hw = mod.detect_hardware_profile()
           print("Windows HW detect:", hw)
           try:
-              app = mod.Launcher(None)
+              app = mod.Launcher(0)
               app.update()
-              for tab in ("overview", "video", "performance", "controls", "folders", "about"):
+              expected_tabs = ("overview", "graphics", "lighting", "options", "optimizations", "controls", "files")
+              for tab in expected_tabs:
+                  assert tab in app._tab_frames, f"Missing tab {tab}"
                   app._switch_tab(tab)
                   app.update()
+              assert app._compute_ui_scale(1920, 1080) > app._compute_ui_scale(1200, 824)
               app.open_controls()
               app.open_debug()
               app.open_folders()

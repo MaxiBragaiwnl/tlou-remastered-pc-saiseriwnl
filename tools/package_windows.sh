@@ -56,6 +56,7 @@ rm -f -- "$stage/gow3_pc/out/pydeps/iced_x86/_iced_x86_py.pyi"
 cp gow3_pc/scripts/*.py "$stage/gow3_pc/scripts/"
 cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py tools/precompile_shaders.py tools/audit_shaders.py tools/tlou_find_shader.py "$stage/tools/"
 cp launcher/tlou_launcher.pyw launcher/updater.py launcher/banner.png "$stage/launcher/"
+cp -r launcher/fonts "$stage/launcher/"
 # The starters, without the icon: the icon is the game's cover.
 bash launcher/build-starters.sh "$stage/TLOU Launcher.exe" "$stage/TLOU Game.exe"
 # The package's version: the launcher's updates (launcher/updater.py) compare it with the releases.
@@ -67,7 +68,8 @@ cp gow3_pc/LICENSE "$stage/LICENSE.txt"
 
 # Licenses of the sources built into the runtime, and of every MSYS2 package whose DLL ships.
 licenses=$stage/licenses
-mkdir -p "$licenses"
+mkdir -p "$licenses/fira-sans"
+cp launcher/fonts/OFL.txt "$licenses/fira-sans/OFL.txt"
 for dir in gow3_pc/gpu/third_party/* gow3_pc/third_party/*; do
     for file in "$dir"/LICENSE* "$dir"/COPYING* "$dir"/COPYRIGHT*; do
         [[ -f $file ]] || continue

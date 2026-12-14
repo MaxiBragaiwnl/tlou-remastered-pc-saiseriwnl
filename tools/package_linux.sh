@@ -168,6 +168,7 @@ find "$stage/python/bin" -maxdepth 1 \( -name 'pip*' -o -name 'idle*' -o -name '
 cp gow3_pc/scripts/*.py "$stage/gow3_pc/scripts/"
 cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py tools/precompile_shaders.py tools/audit_shaders.py tools/tlou_find_shader.py "$stage/tools/"
 cp launcher/tlou_launcher.pyw launcher/updater.py launcher/banner.png "$stage/launcher/"
+cp -r launcher/fonts "$stage/launcher/"
 
 # The starters: the package's Python on the launcher and on run_game.py (TLOU Game.exe's job).
 cat > "$stage/TLOU-Launcher" <<'EOF'
@@ -202,9 +203,10 @@ for dir in gow3_pc/gpu/third_party/* gow3_pc/third_party/*; do
         cp "$file" "$licenses/$(basename -- "$dir")/"
     done
 done
-mkdir -p "$licenses/nvidia-dlss" "$licenses/gow3-dlss-bridge"
+mkdir -p "$licenses/nvidia-dlss" "$licenses/gow3-dlss-bridge" "$licenses/fira-sans"
 cp "downloads/dlss-sdk-$dlss_version/LICENSE.txt" "$licenses/nvidia-dlss/LICENSE.txt"
 cp gow3_pc/gpu/dlss_bridge/LICENSE.txt "$licenses/gow3-dlss-bridge/LICENSE.txt"
+cp launcher/fonts/OFL.txt "$licenses/fira-sans/OFL.txt"
 cp "$lib/LICENSE.txt" "$licenses/python/LICENSE.txt"
 # The shipped libraries' licenses: Arch's package of each (/usr/share/licenses), FFmpeg's from
 # tools/build_ffmpeg_min.sh's prefix.

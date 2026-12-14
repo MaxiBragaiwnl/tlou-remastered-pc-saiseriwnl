@@ -94,8 +94,23 @@ def patch_fs_loads(image, ph, base):
     return patched
 
 
+def find_ci(folder, *parts):
+    cur = Path(folder)
+    for part in parts:
+        exact = cur / part
+        if exact.exists():
+            cur = exact
+            continue
+        target = part.lower()
+        match = next((p for p in cur.iterdir() if p.name.lower() == target), None)
+        if match is None:
+            return exact
+        cur = match
+    return cur
+
+
 def link(game, out, module_names=DEFAULT_MODULES, executable='eboot.bin'):
-    main = module(game / executable)
+    main = module(find_ci(game, executable))
     raw = (out / 'boot.bin').read_bytes()
     magic, size, entry, ns, nr, ni, flags = unpack('<8s6Q', raw, 0)
     if magic != b'G3PROBE2':
@@ -128,7 +143,7 @@ def link(game, out, module_names=DEFAULT_MODULES, executable='eboot.bin'):
     fs_patched = patch_fs_loads(image, main['ph'], 0)
     tls_module = 2
     for filename in module_names:
-        m = module(game / 'sce_module' / filename)
+        m = module(find_ci(game, 'sce_module', filename))
         loads = [p for p in m['ph'] if p['type'] in (1, 0x61000010)]
         modsize = max(p['vaddr'] + p['memsz'] for p in loads)
         if base + modsize > 512 * 1024 * 1024:

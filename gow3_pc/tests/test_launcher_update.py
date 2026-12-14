@@ -2,10 +2,12 @@
 from paths import ROOT
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -209,6 +211,85 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             ver_tup = self.launcher.updater.installed_version(Path(tmp))
             self.assertEqual(ver_tup, (0, 7, 0))
             self.assertEqual(f"v{self.launcher.updater.version_text(ver_tup)}", "v0.7.0")
+
+    def test_resolve_game_folder_and_probe_boot_view(self):
+        probe_tlou = self.launcher.tool("probe_tlou")
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "TLOU"
+            base = container / "CUSA00552"
+            (base / "SCE_SYS").mkdir(parents=True)
+            (base / "SCE_MODULE").mkdir()
+            (base / "EBOOT.BIN").write_bytes(b"ELF_BASE")
+            (base / "SCE_SYS" / "PARAM.SFO").write_bytes(b"SFO_BASE")
+            (base / "SCE_MODULE" / "LIBSCEFIOS2.PRX").write_bytes(b"PRX")
+
+            resolved = self.launcher.resolve_game_folder(container)
+            self.assertEqual(resolved, base)
+            self.assertIsNotNone(self.launcher.eboot_path(base))
+            self.assertEqual(probe_tlou.resolve_game_folder(container), base)
+
+            upd = container / "CUSA00552-patch"
+            (upd / "UROOT" / "SCE_SYS").mkdir(parents=True)
+            (upd / "UROOT" / "EBOOT.BIN").write_bytes(b"ELF_UPD")
+            (upd / "UROOT" / "SCE_SYS" / "PARAM.SFO").write_bytes(b"SFO_UPD")
+            resolved_upd = self.launcher.resolve_update_folder(upd)
+            self.assertEqual(resolved_upd, upd / "UROOT")
+
+            with mock.patch.dict(os.environ, {"GOW3_DATA_DIR": str(Path(tmp) / "data")}):
+                out_view = probe_tlou.boot_view(base, upd / "UROOT")
+                self.assertTrue((out_view / "eboot.bin").exists())
+                self.assertEqual((out_view / "eboot.bin").read_bytes(), b"ELF_UPD")
+                self.assertEqual((out_view / "sce_sys" / "param.sfo").read_bytes(), b"SFO_UPD")
+                self.assertEqual((out_view / "sce_module" / "libSceFios2.prx").read_bytes(), b"PRX")
+
+    def test_bundled_fira_sans_ui_scale_and_fork_i18n(self):
+        for lang in ("es", "en", "pt"):
+            for key in ("nav_options", "card_ui_options", "card_updates", "card_monitoring", "card_overview_game", "update_prompt_msg"):
+                self.assertIn(key, self.launcher.FORK_I18N[lang], msg=f"Missing {key} for {lang}")
+        self.assertTrue((self.launcher.FONTS_DIR / "FiraSans-Regular.ttf").is_file())
+        engine = self.launcher.FontEngine(scale=1.25)
+        if engine.pil:
+            self.assertIn("FiraSans", engine.paths["regular"])
+            self.assertIn("FiraSans", engine.paths["bold"])
+        self.assertEqual(engine.scaled(12), 15)
+        with tempfile.TemporaryDirectory() as tmp:
+            sw = Path(tmp) / "launcher.json"
+            self.assertEqual(self.launcher.read_ui_font_scale(sw), 100)
+            self.assertTrue(self.launcher.read_auto_update_check(sw))
+            sw.write_text('{"ui_font_scale": 135, "auto_update_check": false}\n', encoding="utf-8")
+            self.assertEqual(self.launcher.read_ui_font_scale(sw), 135)
+            self.assertFalse(self.launcher.read_auto_update_check(sw))
+            sw.write_text('{"ui_font_scale": 999}\n', encoding="utf-8")
+            self.assertEqual(self.launcher.read_ui_font_scale(sw), 150)
+
+        dummy = types.SimpleNamespace(WIDTH=1200, HEIGHT=824, ui_font_scale_val=100, winfo_exists=lambda: False)
+        compute = self.launcher.Launcher._compute_ui_scale
+        self.assertEqual(compute(dummy, 1200, 824), 1.0)
+        self.assertGreater(compute(dummy, 1920, 1040), 1.35)
+        dummy.ui_font_scale_val = 125
+        self.assertGreater(compute(dummy, 1920, 1040), compute(dummy, 1200, 824))
+
+    def test_modern_slider_tracks_full_canvas_width(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError as exc:
+            self.skipTest(f"no display: {exc}")
+        try:
+            var = tk.IntVar(value=50)
+            slider = self.launcher.ModernSlider(root, self.launcher.FontEngine(1.0), "Scale", var, 0, 100, step=5)
+            slider.canvas.winfo_width = lambda: 600
+            w, pad, _cy, _r, _bh = slider._track_geom()
+            self.assertEqual(w, 600)
+            slider._drag(types.SimpleNamespace(x=pad))
+            self.assertEqual(var.get(), 0)
+            slider._drag(types.SimpleNamespace(x=w // 2))
+            self.assertEqual(var.get(), 50)
+            slider._drag(types.SimpleNamespace(x=w - pad))
+            self.assertEqual(var.get(), 100)
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":
