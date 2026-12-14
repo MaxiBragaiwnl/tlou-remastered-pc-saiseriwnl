@@ -142,6 +142,7 @@ jobs:
 
       - name: Attach Windows package to release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
