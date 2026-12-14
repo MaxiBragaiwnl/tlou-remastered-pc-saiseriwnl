@@ -8,6 +8,8 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
+struct FfxVkFrameGenerationAcquiredPair;
+
 namespace Frontend {
 class WindowSDL;
 }
@@ -31,8 +33,14 @@ public:
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
 
+    /// Acquires a generated + real swapchain image pair for FSR 3.1 Frame Generation.
+    bool AcquireNextImagePair(FfxVkFrameGenerationAcquiredPair* out_pair);
+
     /// Presents the current image and move to the next one
     bool Present();
+
+    /// Presents an explicit swapchain image index.
+    bool PresentImage(u32 index);
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -42,8 +50,28 @@ public:
         return images[image_index];
     }
 
+    vk::Image Image(u32 index) const {
+        return images[index];
+    }
+
     vk::ImageView ImageView() const {
         return images_view[image_index];
+    }
+
+    vk::ImageView ImageView(u32 index) const {
+        return images_view[index];
+    }
+
+    u32 ImageIndex() const {
+        return image_index;
+    }
+
+    vk::PresentModeKHR GetPresentMode() const {
+        return present_mode;
+    }
+
+    bool NeedsRecreation() const {
+        return needs_recreation;
     }
 
     vk::SurfaceFormatKHR GetSurfaceFormat() const {
@@ -75,11 +103,15 @@ public:
     }
 
     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
-        return image_acquired[frame_index];
+        return last_acquired_semaphore ? last_acquired_semaphore : image_acquired[0];
     }
 
     [[nodiscard]] vk::Semaphore GetPresentReadySemaphore() const {
         return present_ready[image_index];
+    }
+
+    [[nodiscard]] vk::Semaphore GetPresentReadySemaphore(u32 index) const {
+        return present_ready[index];
     }
 
     bool HasHDR() const {
@@ -111,6 +143,9 @@ private:
     /// gow3: replaces a lost surface with a new one on the same window
     void RecreateSurface();
 
+    vk::Result AcquireRawImage(VkSemaphore semaphore, u32* out_index);
+    vk::Semaphore NextAcquireSemaphore();
+
     /// Destroys current swapchain resources
     void Destroy();
 
@@ -141,6 +176,8 @@ private:
     u32 image_count = 0;
     u32 image_index = 0;
     u32 frame_index = 0;
+    u32 acquire_index = 0;
+    vk::Semaphore last_acquired_semaphore{};
     bool needs_recreation = true;
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output

@@ -8,30 +8,40 @@ Usage: tlou_launcher.pyw [--seconds N] [--close-after S]   (for tests: a time li
 for the launcher's window; default none)
 """
 import ctypes
+import importlib
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import updater  # noqa: E402  (launcher/updater.py: updates from the GitHub releases)
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "tools"))
-import gow3_data  # noqa: E402  (tools/gow3_data.py: the player data's root folder, GOW3_DATA_DIR)
-# The player data (settings, saves, logs, caches) lives outside the package's own folder:
-# analysis/ in a checkout, or GOW3_DATA_DIR (~/.local/share/tlou-remastered inside the AppImage,
-# whose filesystem is read-only).
-DATA = gow3_data.data_root(ROOT)
+try:
+    import gow3_data  # noqa: E402  (tools/gow3_data.py: the player data's root folder, GOW3_DATA_DIR)
+    DATA = gow3_data.data_root(ROOT)
+except ImportError:
+    gow3_data = None
+    DATA = Path(os.environ["GOW3_DATA_DIR"]).expanduser() if os.environ.get("GOW3_DATA_DIR") else ROOT / "analysis"
+FORK_NAME = "SaiSeriwnl"
+FORK_SIGNATURE = f"Fork by {FORK_NAME}"
+UPSTREAM_REPO = "ravencaio/tlou-remastered-pc"
 ICON = HERE / "assets/icon.ico"   # made from the player's own picture, not in the repository
+LAUNCHER_BANNER = HERE / "banner.png"   # original thematic artwork shipped with the launcher
 GAME_ICON = "sce_sys/icon0.png"   # without it, the icon of the player's own dump, read at run time
 USER = DATA / "tlou-user"
 INI = USER / "tlou.ini"
@@ -44,7 +54,16 @@ GAME = ROOT.parent / "CUSA00552"
 FPS = ["30", "40", "45", "50", "55", "60", "75", "90", "100", "120"]
 DISPLAY = {"borderless": "borderless", "fullscreen": "fullscreen", "windowed": "windowed"}   # text key: value
 UPSCALERS = {"off": "off", "FSR 3": "fsr3", "TAA": "taa", "DLSS": "dlss", "XeSS": "xess"}
+FRAME_GEN_MODES = {"fg_auto": "auto", "fg_fsr3": "fsr3", "fg_dlss": "dlss"}
+EXTRA_UPSCALERS = {"FSR 4": "fsr4", "FSR 4.1.1": "fsr411"}
 PRESETS = {"q_native": "0", "q_quality": "1", "q_balanced": "2", "q_performance": "3", "q_ultra": "4"}
+FRAMES_QUEUED_CHOICES = ("1", "2", "0")
+LIVE_RES_CHOICES = ("0", "-1", "1")
+OVERLAY_KEYS = ("overlay_fps", "overlay_frametime", "overlay_upscaler",
+                "overlay_gpu", "overlay_cpu", "overlay_ram", "overlay_vram")
+OVERLAY_CORNERS = ("0", "1", "2", "3")
+OVERLAY_LAYOUTS = ("0", "1")
+MENU_SHORTCUTS = ("0", "1", "2")
 # The size the game draws at (output_res in tlou.ini; tools/probe_tlou.py patches the game's
 # render size to it at start). The ultrawide sizes (21:9, 32:9) also get the aspect ratio patches.
 # Sizes above 4K's pixel count (5120x2160) do not fit the game's GPU memory (render_extra_mib).
@@ -189,8 +208,17 @@ STARTUP = [
         # callbacks per call, not one per frame (tools/probe_tlou.py package_login_batch_patch).
         ("Login de pacotes em lote no loading (carrega mais rápido)", "TLOU_FAST_LOADING", "1", "0", True),
         ("Enviar o quadro à GPU em partes (mais lento na GTX 1050 Ti)", "GOW3_EARLY_SUBMIT", "1", "0", False),
+        ("Vetores de movimento de personagens (Object Motion G-buffer)", "GOW3_CHARACTER_MOTION", "1", "0", True),
+        ("Efeitos leves de renderização (mais FPS em iGPUs)", "TLOU_LIGHT_EFFECTS", "1", "0", False),
     ]),
 ]
+# Tri-state hardware/driver overrides (Auto leaves env unset so gow3_data/GPU defaults decide).
+HARDWARE_OVERRIDES = (
+    ("GOW3_SUBGROUP_PIN", "1", "0"),
+    ("GOW3_ON_DEMAND_PIPELINES", "1", "0"),
+    ("GOW3_PRESENT_SKIP_CLEAR", "1", "0"),
+    ("GOW3_READBACK_WAKE", "1", "0"),
+)
 
 # The debug menu in the launcher's languages: {Portuguese text: the other languages, in this order}.
 DEBUG_LANGUAGES = ("en", "es", "fr", "de", "it", "pl", "ru", "ja")
@@ -996,6 +1024,24 @@ DEBUG_TEXT = {
         'Wysyłaj klatkę do GPU w częściach (wolniej na GTX 1050 Ti)',
         'Отправлять кадр на GPU частями (медленнее на GTX 1050 Ti)',
         'フレームを分割してGPUに送信 (GTX 1050 Tiでは低速)'),
+    'Vetores de movimento de personagens (Object Motion G-buffer)': (
+        'Character motion vectors (Object Motion G-buffer)',
+        'Vectores de movimiento de personajes (Object Motion G-buffer)',
+        'Vecteurs de mouvement des personnages (Object Motion G-buffer)',
+        'Charakter-Bewegungsvektoren (Object Motion G-buffer)',
+        'Vettori di movimento dei personaggi (Object Motion G-buffer)',
+        'Wektory ruchu postaci (Object Motion G-buffer)',
+        'Векторы движения персонажей (Object Motion G-buffer)',
+        'キャラクターのモーションベクター (Object Motion G-buffer)'),
+    'Efeitos leves de renderização (mais FPS em iGPUs)': (
+        'Lighter rendering effects (higher FPS on iGPUs)',
+        'Efectos de renderizado ligeros (más FPS en iGPUs)',
+        'Effets de rendu allégés (plus d’IPS sur iGPU)',
+        'Leichtere Render-Effekte (mehr FPS auf iGPUs)',
+        'Effetti di rendering leggeri (più FPS su iGPU)',
+        'Lżejsze efekty renderowania (więcej FPS na iGPU)',
+        'Облегчённые эффекты рендера (больше FPS на iGPU)',
+        '軽量レンダリング効果 (iGPUで高FPS)'),
 }
 
 # Controls window: the keyboard and mouse maps the game reads from tlou.ini (key_map, mouse_map:
@@ -1743,6 +1789,47 @@ CLEAR_TABLE = {
 }
 for _code, _values in CLEAR_TABLE.items():
     TEXTS[_code].update(zip(CLEAR_KEYS, _values))
+PRECOMPILE_KEYS = "precompile_cache precompile_working precompile_done precompile_running precompile_failed".split()
+PRECOMPILE_TABLE = {
+    "pt": ["Pré-compilar", "Pré-compilando shaders e pipelines...",
+           "Pronto: {pipelines} pipelines, {packed} em pacote ({secs:.1f}s).",
+           "Feche o jogo antes de pré-compilar o cache.",
+           "Falha ao pré-compilar o cache de shaders."],
+    "en": ["Precompile", "Precompiling shaders and pipelines...",
+           "Ready: {pipelines} pipelines, {packed} packed ({secs:.1f}s).",
+           "Close the game before precompiling the cache.",
+           "Could not precompile the shader cache."],
+    "es": ["Precompilar", "Precompilando shaders y pipelines...",
+           "Listo: {pipelines} pipelines, {packed} en paquete ({secs:.1f}s).",
+           "Cierra el juego antes de precompilar la caché.",
+           "No se pudo precompilar la caché de shaders."],
+    "fr": ["Précompiler", "Précompilation des shaders et pipelines...",
+           "Prêt : {pipelines} pipelines, {packed} empaquetés ({secs:.1f}s).",
+           "Fermez le jeu avant de précompiler le cache.",
+           "Impossible de précompiler le cache de shaders."],
+    "de": ["Vorkompilieren", "Shader und Pipelines werden vorkompiliert...",
+           "Fertig: {pipelines} Pipelines, {packed} gepackt ({secs:.1f}s).",
+           "Schließe das Spiel vor dem Vorkompilieren des Caches.",
+           "Shader-Cache konnte nicht vorkompiliert werden."],
+    "it": ["Precompila", "Precompilazione di shader e pipeline...",
+           "Pronto: {pipelines} pipeline, {packed} impacchettati ({secs:.1f}s).",
+           "Chiudi il gioco prima di precompilare la cache.",
+           "Impossibile precompilare la cache degli shader."],
+    "pl": ["Prekompiluj", "Prekompilacja shaderów i potoków...",
+           "Gotowe: {pipelines} potoków, {packed} spakowanych ({secs:.1f}s).",
+           "Zamknij grę przed prekompilacją pamięci podręcznej.",
+           "Nie udało się prekompilować pamięci podręcznej shaderów."],
+    "ru": ["Скомпилировать", "Предкомпиляция шейдеров и конвейеров...",
+           "Готово: {pipelines} конвейеров, {packed} в пакете ({secs:.1f}с).",
+           "Закройте игру перед предкомпиляцией кэша.",
+           "Не удалось предкомпилировать кэш шейдеров."],
+    "ja": ["事前コンパイル", "シェーダーとパイプラインを事前コンパイル中...",
+           "完了: {pipelines} パイプライン, {packed} パック済み ({secs:.1f}秒)。",
+           "事前コンパイルの前にゲームを終了してください。",
+           "シェーダーキャッシュの事前コンパイルに失敗しました。"],
+}
+for _code, _values in PRECOMPILE_TABLE.items():
+    TEXTS[_code].update(zip(PRECOMPILE_KEYS, _values))
 # The ambient shadows' size (Video section; tools/probe_tlou.py AMBIENT_SHADOWS_HALF, #66).
 AMBIENT_TEXT = {
     "pt": "Sombras de contato em meia resolução (menos contorno)",
@@ -2157,6 +2244,32 @@ SYSTEM_LANGUAGE_TEXT = {
 for _code, (_label, _info) in SYSTEM_LANGUAGE_TEXT.items():
     TEXTS[_code]["system_language"] = _label
     INFO_TEXT.setdefault(_code, {})["system_language"] = _info
+FRAME_GEN_TEXT = {
+    "pt": ("Geração de quadros", "Gera um quadro intermediário entre cada quadro real usando NVIDIA DLSS Frame Generation (RTX 40+) ou AMD FSR 3.1 Optical Flow."),
+    "en": ("Frame Generation", "Generates an intermediate frame between rendered frames using NVIDIA DLSS Frame Generation (RTX 40+) or AMD FSR 3.1 Optical Flow."),
+    "es": ("Generación de fotogramas", "Genera un fotograma intermedio entre cada fotograma real usando NVIDIA DLSS Frame Generation (RTX 40+) o AMD FSR 3.1 Optical Flow."),
+    "fr": ("Génération d'images", "Génère une image intermédiaire entre chaque image rendue via NVIDIA DLSS Frame Generation (RTX 40+) ou le flux optique FSR 3.1."),
+    "de": ("Frame Generation", "Erzeugt ein Zwischenbild pro gerendertem Frame mittels NVIDIA DLSS Frame Generation (RTX 40+) oder FSR 3.1 Optical Flow."),
+    "it": ("Generazione fotogrammi", "Genera un fotograma intermedio tra quelli renderizzati tramite NVIDIA DLSS Frame Generation (RTX 40+) o FSR 3.1 Optical Flow."),
+    "pl": ("Generowanie klatek", "Generuje dodatkową klatkę pośrednią między klatkami za pomocą NVIDIA DLSS Frame Generation (RTX 40+) lub FSR 3.1 Optical Flow."),
+    "ru": ("Генерация кадров", "Создаёт промежуточный кадр между отрисованными с помощью NVIDIA DLSS Frame Generation (RTX 40+) или FSR 3.1 Optical Flow."),
+    "ja": ("フレーム生成", "NVIDIA DLSS Frame Generation (RTX 40+) または FSR 3.1 オプティカルフローで補間フレームを生成します。"),
+}
+for _code, (_label, _info) in FRAME_GEN_TEXT.items():
+    TEXTS[_code]["frame_gen"] = _label
+    INFO_TEXT.setdefault(_code, {})["frame_gen"] = _info
+FRAME_GEN_MODE_TEXT = {
+    "pt": ("Motor Frame Gen", "Auto usa DLSS Frame Generation em GPUs RTX 40+ e FSR 3.1 nas demais. DLSS requer placa NVIDIA RTX 40+ e arquivos DLSS-G.", "Auto", "FSR 3.1", "NVIDIA DLSS"),
+    "en": ("Frame Gen Backend", "Auto uses DLSS Frame Generation on RTX 40+ GPUs and falls back to FSR 3.1 elsewhere.", "Auto", "FSR 3.1", "NVIDIA DLSS"),
+    "es": ("Motor Frame Gen", "Auto usa DLSS Frame Generation en GPUs RTX 40+ y FSR 3.1 en las demás. Si DLSS no es compatible, vuelve automáticamente a FSR 3.1.", "Auto", "FSR 3.1", "NVIDIA DLSS"),
+}
+for _code in TEXTS:
+    _label, _info, _auto, _fsr3, _dlss = FRAME_GEN_MODE_TEXT.get(_code, FRAME_GEN_MODE_TEXT["en"])
+    TEXTS[_code]["frame_gen_mode"] = _label
+    TEXTS[_code]["fg_auto"] = _auto
+    TEXTS[_code]["fg_fsr3"] = _fsr3
+    TEXTS[_code]["fg_dlss"] = _dlss
+    INFO_TEXT.setdefault(_code, {})["frame_gen_mode"] = _info
 # Updates from the GitHub releases (launcher/updater.py): {} is the version, then the size in MB.
 UPDATE_KEYS = "update_button update_available update_confirm update_downloading update_installing update_failed update_close_game".split()
 UPDATE_TABLE = {
@@ -2254,11 +2367,13 @@ for _code, _value in MERGED_TEXT.items():
 
 
 def merged_with_base_executable(game):
-    """tools/probe_tlou.py's check; False when it can't be loaded."""
+    """tools/probe_tlou.py's check; falls back to an inline check when it can't be loaded."""
     try:
-        return tool("probe_tlou").merged_with_base_executable(Path(game))
+        return bool(tool("probe_tlou").merged_with_base_executable(Path(game)))
     except Exception:
-        return False
+        game = Path(game)
+        eboot = game / "eboot.bin"
+        return (game / "patch.psarc").is_file() and eboot.is_file() and base_executable(eboot)
 
 
 # Under the game folder (Folders window): green when the game's executable is 1.11's or update 1.11 is
@@ -2305,15 +2420,23 @@ def sfo_values(path):
     """The entries of a param.sfo (strings and integers); tools/install_update.py's reader, kept here
     because the release package does not ship that tool."""
     data = Path(path).read_bytes()
+    if len(data) < 20:
+        raise ValueError("param.sfo is too small")
     magic, _, keys, values, count = struct.unpack_from("<IIIII", data)
     if magic != 0x46535000:
         raise ValueError("not a param.sfo")
     found = {}
     for i in range(count):
         key_at, kind, length, _, value_at = struct.unpack_from("<HHIII", data, 20 + i * 16)
-        key = data[keys + key_at:data.index(bytes(1), keys + key_at)].decode("ascii", "replace")
+        end = data.index(bytes(1), keys + key_at)
+        key = data[keys + key_at:end].decode("ascii", "replace")
         raw = data[values + value_at:values + value_at + length]
-        found[key] = struct.unpack("<I", raw[:4])[0] if kind == 0x0404 else             raw.rstrip(bytes(1)).decode("utf-8", "replace")
+        if kind == 0x0404:
+            if len(raw) < 4:
+                raise ValueError("truncated param.sfo integer")
+            found[key] = struct.unpack("<I", raw[:4])[0]
+        else:
+            found[key] = raw.rstrip(bytes(1)).decode("utf-8", "replace")
     return found
 
 
@@ -2340,13 +2463,13 @@ def check_update_folder(folder, game):
                  if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
     if root is None:
         return None, ("update_no_files",)
+    if root.resolve() == Path(game).resolve():
+        return None, ("update_is_game",)
     try:
-        if root.resolve() == Path(game).resolve():
-            return None, ("update_is_game",)
         update = sfo_values(root / "sce_sys/param.sfo")
         base = sfo_values(Path(game) / "sce_sys/param.sfo") if (Path(game) / "sce_sys/param.sfo").is_file() else {}
-    except Exception:
-        return None, ("update_no_files",)
+    except (OSError, ValueError, struct.error, IndexError) as error:
+        return None, ("update_sfo_error", str(error))
     if update.get("CATEGORY") != "gp":
         return None, ("update_not_update",)
     if base.get("TITLE_ID") and update.get("TITLE_ID") != base.get("TITLE_ID"):
@@ -2359,8 +2482,11 @@ def check_update_folder(folder, game):
 def found_update(game):
     """The update tools/probe_tlou.py finds next to the game folder without a chosen one, or None."""
     game = Path(game)
-    return next((candidate for candidate in (game.parent / (game.name + s) for s in ("-patch", "-update"))
-                 if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
+    for candidate in (game.parent / (game.name + s) for s in ("-patch", "-update")):
+        for root in (candidate / "uroot", candidate):
+            if (root / "eboot.bin").is_file() and (root / "sce_sys/param.sfo").is_file():
+                return root
+    return None
 
 
 def game_has_update(folders):
@@ -2373,8 +2499,21 @@ def game_has_update(folders):
     update = found_update(game)
     return update is not None and check_update_folder(update, game)[1] is None
 
-BG, PANEL, TEXT, MUTED, ACCENT, ACCENT_HOT = "#090909", "#141414", "#ece9e2", "#8f8f88", "#c8862a", "#e4a23f"
-DISABLED, ERROR, OK = "#2b2b2b", "#e06c5a", "#6cc070"
+BG = "#0a0c10"
+SIDEBAR_BG = "#0f131b"
+PANEL = "#141923"
+CARD_BG = "#141923"
+CARD_ALT = "#1b2230"
+BORDER = "#242c3d"
+TEXT = "#f1f5f9"
+MUTED = "#94a3b8"
+SUBTLE = "#64748b"
+ACCENT = "#e09f3e"
+ACCENT_HOT = "#f2b857"
+DISABLED = "#272e3d"
+ERROR = "#f87171"
+OK = "#4ade80"
+INFO = "#38bdf8"
 
 
 def read_ini(path=None):
@@ -2529,6 +2668,8 @@ def read_switches(path=None):
 def read_overrides(path=None):
     """The debug menu's startup options that differ from their defaults: {variable: value}."""
     known = {option[1]: option[2:4] for _, options in STARTUP for option in options}
+    for name, on_val, off_val in HARDWARE_OVERRIDES:
+        known[name] = (on_val, off_val)
     try:
         saved = json.loads((path or SWITCHES).read_text(encoding="utf-8")).get("overrides", {})
     except (OSError, ValueError, AttributeError):
@@ -2544,6 +2685,14 @@ def read_ui_language(path=None):
     return saved if saved in TEXTS else DEFAULT_LANGUAGE
 
 
+def read_auto_hardware_done(path=None):
+    try:
+        saved = json.loads((path or SWITCHES).read_text(encoding="utf-8")).get("auto_hardware_configured", False)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(saved)
+
+
 def read_folders(path=None):
     """{key: folder} chosen in the launcher; a missing or empty one is the default."""
     try:
@@ -2555,6 +2704,30 @@ def read_folders(path=None):
 
 def game_folder(folders):
     return Path(folders.get("game") or GAME)
+
+
+def discover_game_folder(folders=None, require_eboot=True):
+    """Finds the CUSA00552 folder cleanly without hardcoded machine paths."""
+    folders = folders or {}
+    candidates = []
+    if folders.get("game"):
+        candidates.append(Path(folders["game"]))
+    candidates.extend([GAME, ROOT / "CUSA00552"])
+    try:
+        for child in sorted(ROOT.parent.iterdir()):
+            if child.is_dir():
+                cand = child / "CUSA00552"
+                if cand.is_dir() and cand not in candidates:
+                    candidates.append(cand)
+    except OSError:
+        pass
+    for cand in candidates:
+        if require_eboot:
+            if (cand / "eboot.bin").is_file():
+                return cand
+        elif any((cand / rel).is_file() for rel in ART) or (cand / GAME_ICON).is_file():
+            return cand
+    return None
 
 
 def game_command(python, folders, seconds=0):
@@ -2569,8 +2742,12 @@ def game_command(python, folders, seconds=0):
 
 def load_art(width, height, game=None):
     """The dump's key art, covering width x height and kept to its right edge; None without it."""
-    folder = Path(game or GAME)
-    path = next((folder / p for p in ART if (folder / p).is_file()), None)
+    folder = Path(game) if game else None
+    candidates = [folder] if folder else []
+    fallback = discover_game_folder(require_eboot=False)
+    if fallback and fallback not in candidates:
+        candidates.append(fallback)
+    path = next((f / p for f in candidates if f for p in ART if (f / p).is_file()), None)
     if path is None:
         return None
     try:
@@ -2648,6 +2825,8 @@ def game_env(switches, base=None, overrides=None, folders=None):
     env = dict(os.environ if base is None else base)
     overrides = overrides or {}
     env.update(overrides)
+    if gow3_data is not None:
+        gow3_data.apply_intel_linux_defaults(env)
     # This host's game build runs at the wrong speed with the monotonic fallback;
     # preserve the calibrated native clock unless Startup explicitly disables it.
     env["GOW3_NATIVE_TSC"] = overrides.get("GOW3_NATIVE_TSC", "1")
@@ -2674,6 +2853,52 @@ def game_env(switches, base=None, overrides=None, folders=None):
 # binaries), <serial>.gpu-<n> (another GPU's, kept aside) and <serial>.zip (archived mode). Only
 # these are cleared, never the rest of a folder the player chose.
 CACHE_SERIAL = "CUSA00552"
+
+
+def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=None):
+    """Build the command invoking tools/precompile_shaders.py to warm and pack the shader cache."""
+    cmd = [
+        sys.executable,
+        str(ROOT / "tools" / "precompile_shaders.py"),
+        "--cache-dir",
+        str(Path(cache_dir) / CACHE_SERIAL),
+        "--serial",
+        CACHE_SERIAL,
+        "--warm-cache",
+        "--migrate-profile",
+    ]
+    if game_dir and (Path(game_dir) / "eboot.bin").is_file():
+        cmd += ["--game", str(game_dir)]
+    if resolution:
+        cmd += ["--resolution", str(resolution)]
+    if json_path:
+        cmd += ["--json", str(json_path)]
+    return cmd
+
+
+def run_precompile_cache(cache_dir, game_dir=None, resolution=None):
+    """Run offline cache warming/migration and return (ok, stats_or_error)."""
+    script = ROOT / "tools" / "precompile_shaders.py"
+    if not script.is_file():
+        return False, {"error": f"Missing {script}"}
+    env = dict(os.environ)
+    if gow3_data is not None:
+        gow3_data.apply_intel_linux_defaults(env)
+    env.setdefault("GOW3_DIRECT_MEMORY_ACCESS", "1")
+    with tempfile.TemporaryDirectory(prefix="tlou-ui-precompile-") as tmp:
+        report = Path(tmp) / "warm.json"
+        cmd = precompile_cache_cmd(cache_dir, game_dir=game_dir, resolution=resolution, json_path=report)
+        proc = subprocess.run(cmd, env=env, cwd=str(ROOT), capture_output=True, text=True)
+        if proc.returncode != 0 or not report.is_file():
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return False, {"error": err}
+        data = json.loads(report.read_text(encoding="utf-8"))
+        warm = data.get("warm", {})
+        return True, {
+            "pipelines": int(warm.get("pipelines_warmed", 0)),
+            "packed": int(warm.get("shaders_packed", 0)) + int(warm.get("binaries_packed", 0)),
+            "secs": float(data.get("elapsed_s", 0.0)),
+        }
 
 
 def cache_entries(folder):
@@ -3259,12 +3484,1318 @@ class PadView:
         c.itemconfigure(self.light_bar, fill="#4b7bec" if connected else "#2a2a2a")
 
 
+FORK_I18N = {
+    "es": {
+        "nav_overview": "Inicio",
+        "nav_graphics": "Gráficos & Escalado",
+        "nav_lighting": "Iluminación & FX",
+        "nav_optimizations": "Optimizaciones",
+        "nav_controls": "Overlay & Mando",
+        "nav_files": "Carpetas & Info",
+        "card_hardware": "Hardware Detectado y Configuración Óptima",
+        "hw_auto_desc": "Detecta GPU, VRAM, CPU, RAM y sistema en cualquier equipo para aplicar los ajustes recomendados.",
+        "hw_apply_btn": "Detectar y aplicar mejor config",
+        "hw_applied": "Configuración óptima aplicada para {}",
+        "hw_tier_high": "Gama Alta",
+        "hw_tier_mid": "Gama Media",
+        "hw_tier_entry": "Eficiencia / Integrada",
+        "hw_tuning_note": "Ajuste automático para {} ({})",
+        "card_quick": "Ajustes Rápidos",
+        "card_display": "Pantalla y Sincronización",
+        "card_upscaling": "Escalado Temporal, DLSS / XeSS & FrameGen",
+        "card_rcas": "FSR 1 Espacial & Nitidez RCAS (3D Aislado)",
+        "card_memory": "Memoria de Vídeo, Filtrado y Sombras Base",
+        "card_lighting": "Iluminación y Sombras Avanzadas",
+        "card_distance": "Distancia de Dibujado (Experimental)",
+        "card_post": "Efectos de Post-Procesado",
+        "card_cache": "Caché de Shaders y Precompilación",
+        "card_runtime": "Runtime, CPU y Readbacks de GPU",
+        "card_hw_tuning": "Optimizaciones del Port y Drivers",
+        "card_startup": "Opciones de Arranque del Port (Avanzado)",
+        "card_live": "Toggles en Vivo (Sin Reiniciar)",
+        "card_overlay": "Overlay de Rendimiento In-Game (Insert / LT+R3)",
+        "card_overlay_items": "Métricas Visibles",
+        "card_controls": "Controles y Correcciones de Gameplay",
+        "card_folders": "Rutas del Juego, Partidas y Caché",
+        "card_fork": "Acerca del Port y Tecnologías",
+        "stat_game": "Estado del Juego",
+        "stat_pipeline": "Pipeline Activo",
+        "stat_cache": "Caché de Shaders",
+        "stat_hardware": "Hardware",
+        "game_ok_short": "Update v1.11 lista",
+        "game_warn_short": "Falta Update v1.11",
+        "game_missing_short": "Sin archivos del juego",
+        "cache_empty_short": "Sin caché compilada",
+        "cache_files_fmt": "{files} archivos · {mib:.1f} MiB",
+        "cache_dirs_fmt": "{entries} dirs · {files} archivos · {mib:.1f} MiB",
+        "frames_queued": "Fotogramas en cola (Latencia)",
+        "fq_1": "1 (Baja latencia · Recomendado)",
+        "fq_2": "2 (Más estable · Algo más de latencia)",
+        "fq_0": "Sin límite (Automático)",
+        "live_resolution": "Cambio de resolución/calidad en vivo",
+        "lr_0": "Al iniciar (Parche rápido · Recomendado)",
+        "lr_auto": "Automático (GPU potente)",
+        "lr_1": "En vivo (Experimental)",
+        "object_motion": "Vectores de movimiento de objetos",
+        "object_motion_info": "Separa personajes y objetos móviles de la cámara usando el G-buffer de profundidad para evitar ghosting en FSR 3.1 y Frame Generation.",
+        "fsr1": "Reescalado espacial FSR 1 (EASU)",
+        "fsr1_info": "Aplica FSR 1 EASU cuando la imagen es menor que la ventana o en escenas/menús 2D sin cámara activa.",
+        "rcas": "Nitidez RCAS (Aislada del HUD)",
+        "rcas_info": "Aplica contraste adaptativo RCAS únicamente a la escena 3D antes de componer los menús y el HUD a resolución nativa.",
+        "rcas_strength": "Intensidad RCAS",
+        "sharpen": "Nitidez del Upscaler Temporal",
+        "sharpen_info": "Activa el paso de nitidez integrado de FSR 3 / FSR 4 / DLSS / XeSS.",
+        "sharpness": "Fuerza de nitidez temporal",
+        "jitter": "Subpixel Jitter temporal",
+        "jitter_info": "Desplazamiento subpíxel necesario para reconstruir detalle en FSR/DLSS/TAA.",
+        "reactive": "Máscara reactiva FSR",
+        "reactive_info": "Marca partículas y transparencia para reducir estelas temporales (desactivado por defecto en TLOU para evitar ruido).",
+        "fade_distance": "Distancia de aparición de objetos",
+        "sun_shadow_distance": "Distancia de sombras del sol",
+        "light_shadow_distance": "Distancia de sombras de luces",
+        "stale_readback": "Lectura GPU sin espera (Stale readback)",
+        "stale_readback_info": "Gran ganancia de FPS evitando bloqueos CPU-GPU. Desactívalo si notas fallos de luz u objetos.",
+        "deferred_readback": "Readbacks de GPU diferidos",
+        "deferred_readback_info": "Reduce esperas al sincronizar lecturas desde GPU.",
+        "post_all_on": "Activar todos",
+        "post_all_off": "Modo FPS (Desactivar todos)",
+        "open_controls_editor": "Abrir Editor Visual DS4, Teclado y Ratón…",
+        "open_folder": "Abrir carpeta",
+        "create_shortcut": "Crear acceso directo",
+        "shortcut_ok": "Accesos directos creados junto al ejecutable.",
+        "shortcut_na": "Disponible solo en paquetes Windows sin icono personalizado.",
+        "aim_assist": "Asistencia de mira",
+        "flashlight_fix": "Linterna nunca parpadea / apaga",
+        "vibration": "Vibración del mando",
+        "prompts": "Iconos de botones",
+        "menu_shortcut": "Atajo de mando para menú PC",
+        "sc_0": "LT + R3 (Puede coincidir con zoom)",
+        "sc_1": "View + Menu juntos",
+        "sc_2": "Solo teclado (Insert)",
+        "pr_auto": "Automático",
+        "pr_keyboard": "Teclado y ratón",
+        "pr_playstation": "PlayStation",
+        "pr_xbox": "Xbox",
+        "pr_controller": "Del mando conectado",
+        "ov_fps": "FPS",
+        "ov_frametime": "Frametime (ms)",
+        "ov_upscaler": "Upscaler / FG",
+        "ov_gpu": "GPU y uso",
+        "ov_cpu": "CPU del juego",
+        "ov_ram": "RAM",
+        "ov_vram": "VRAM",
+        "ov_scale": "Tamaño de fuente del overlay",
+        "ov_opacity": "Opacidad del fondo",
+        "ov_corner": "Esquina",
+        "ov_layout": "Disposición",
+        "ov_c0": "Superior izquierda",
+        "ov_c1": "Superior derecha",
+        "ov_c2": "Inferior izquierda",
+        "ov_c3": "Inferior derecha",
+        "ov_l0": "En una línea",
+        "ov_l1": "Apilado (una por línea)",
+        "tri_auto": "Auto",
+        "tri_on": "On",
+        "tri_off": "Off",
+        "hw_GOW3_SUBGROUP_PIN": "Alineación de subgroup de shaders",
+        "hw_GOW3_ON_DEMAND_PIPELINES": "Compilación de pipelines bajo demanda",
+        "hw_GOW3_PRESENT_SKIP_CLEAR": "Omitir limpieza innecesaria en Present",
+        "hw_GOW3_READBACK_WAKE": "Despertar rápido en readbacks de GPU",
+        "open_advanced_debug": "Abrir Diagnóstico Avanzado (Toggles en Vivo y Env)…",
+        "controls_card_hint": "Configura todos los botones del DualShock 4, atajos de teclado, sensibilidad de ratón y prueba de vibración.",
+        "version_label": "Versión instalada",
+        "no_shortcuts_linux": "En Linux ejecuta ./TLOU-Launcher o ./TLOU-Game directamente.",
+        "fork_desc": (
+            "Port de PC de The Last of Us Remastered compatible con hardware NVIDIA, AMD e Intel en Windows y Linux.\n\n"
+            "• AMD FSR 3.1 Super Resolution & Frame Generation (Optical Flow) con pacing anti-hitch.\n"
+            "• NVIDIA DLSS Super Resolution & DLSS Frame Generation (DLSS-G) con cola baja (frames_queued=1) y control de latencia.\n"
+            "• Composición nativa de interfaz, retícula de apuntado e intros sin artefactos de reescalado.\n"
+            "• Detección automática de hardware, vectores de movimiento de objetos y precompilación de caché."
+        ),
+        "credits_title": "Créditos del Port Original y Herramientas",
+        "credits_body": (
+            "• Port original: ravencaio/tlou-remastered-pc (basado en shadPS4 video core)\n"
+            "• Tecnologías integradas: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
+            "• Launcher & Updater base: Uncharted PC Port (BilalReloaded) / RecompLauncher"
+        ),
+    },
+    "en": {
+        "nav_overview": "Overview",
+        "nav_graphics": "Graphics & Scaling",
+        "nav_lighting": "Lighting & FX",
+        "nav_optimizations": "Optimizations",
+        "nav_controls": "Overlay & Input",
+        "nav_files": "Folders & Info",
+        "card_hardware": "Detected Hardware & Auto-Configuration",
+        "hw_auto_desc": "Detects GPU, VRAM, CPU, RAM and OS on any PC to apply the optimal performance and visual balance.",
+        "hw_apply_btn": "Detect & Apply Optimal Config",
+        "hw_applied": "Optimal config applied for {}",
+        "hw_tier_high": "High-End GPU",
+        "hw_tier_mid": "Mid-Range GPU",
+        "hw_tier_entry": "Efficiency / Integrated",
+        "hw_tuning_note": "Auto-tuning active for {} ({})",
+        "card_quick": "Quick Essentials",
+        "card_display": "Display & Sync",
+        "card_upscaling": "Temporal Upscaling, DLSS / XeSS & FrameGen",
+        "card_rcas": "Spatial FSR 1 & Isolated 3D RCAS Sharpening",
+        "card_memory": "Video Memory, Filtering & Contact Shadows",
+        "card_lighting": "Advanced Lighting & Shadows",
+        "card_distance": "Draw Distance (Experimental)",
+        "card_post": "Post-Processing Effects",
+        "card_cache": "Shader Cache & Precompilation",
+        "card_runtime": "Runtime, CPU & GPU Readbacks",
+        "card_hw_tuning": "Port & Driver Optimizations",
+        "card_startup": "Startup Environment Overrides (Advanced)",
+        "card_live": "Live Debug Toggles (No Restart)",
+        "card_overlay": "In-Game Performance Overlay (Insert / LT+R3)",
+        "card_overlay_items": "Visible Metrics",
+        "card_controls": "Controls & Gameplay Fixes",
+        "card_folders": "Game, Saves & Shader Cache Paths",
+        "card_fork": "About This Port & Technologies",
+        "stat_game": "Game Status",
+        "stat_pipeline": "Active Pipeline",
+        "stat_cache": "Shader Cache",
+        "stat_hardware": "Hardware",
+        "game_ok_short": "Update v1.11 ready",
+        "game_warn_short": "Update v1.11 missing",
+        "game_missing_short": "Game files missing",
+        "cache_empty_short": "No compiled cache",
+        "cache_files_fmt": "{files} files · {mib:.1f} MiB",
+        "cache_dirs_fmt": "{entries} dirs · {files} files · {mib:.1f} MiB",
+        "frames_queued": "Frames queued (Input latency)",
+        "fq_1": "1 (Low latency · Recommended)",
+        "fq_2": "2 (Steadier · Slightly more delay)",
+        "fq_0": "Unlimited (Unbounded)",
+        "live_resolution": "Live resolution/preset switching",
+        "lr_0": "At startup (Patch · Fastest)",
+        "lr_auto": "Auto (Strong discrete GPU)",
+        "lr_1": "Live (Experimental)",
+        "object_motion": "Object motion vectors",
+        "object_motion_info": "Tracks moving characters and objects separately from the camera via depth prepass G-buffer to prevent ghosting with FSR 3.1 & FrameGen.",
+        "fsr1": "Spatial upscaling FSR 1 (EASU)",
+        "fsr1_info": "Runs FSR 1 EASU when the game image is smaller than the window or on 2D menus without a camera.",
+        "rcas": "RCAS sharpening (UI-isolated)",
+        "rcas_info": "Applies RCAS sharpening strictly to the 3D scene before compositing UI/HUD at native resolution.",
+        "rcas_strength": "RCAS strength",
+        "sharpen": "Temporal upscaler sharpening",
+        "sharpen_info": "Enables built-in sharpening for FSR 3 / FSR 4 / DLSS / XeSS.",
+        "sharpness": "Temporal sharpness",
+        "jitter": "Temporal subpixel jitter",
+        "jitter_info": "Subpixel jitter required for temporal detail reconstruction.",
+        "reactive": "FSR reactive mask",
+        "reactive_info": "Marks transparency/particles (off by default in TLOU to prevent shimmer).",
+        "fade_distance": "Object fade distance",
+        "sun_shadow_distance": "Sun shadow distance",
+        "light_shadow_distance": "Light shadow distance",
+        "stale_readback": "Game reads GPU data without waiting",
+        "stale_readback_info": "Major FPS boost by avoiding CPU-GPU stalls. Turn off if lighting or objects glitch.",
+        "deferred_readback": "Deferred GPU readbacks",
+        "deferred_readback_info": "Fewer synchronization waits for GPU readbacks.",
+        "post_all_on": "Enable all",
+        "post_all_off": "FPS Mode (Disable all)",
+        "open_controls_editor": "Open Visual DS4, Keyboard & Mouse Editor…",
+        "open_folder": "Open folder",
+        "create_shortcut": "Create shortcut",
+        "shortcut_ok": "Shortcuts created beside the executable.",
+        "shortcut_na": "Available only in Windows packages without a custom icon.",
+        "aim_assist": "Aim assist",
+        "flashlight_fix": "Flashlight never flickers / dies",
+        "vibration": "Controller vibration",
+        "prompts": "Button prompts",
+        "menu_shortcut": "Controller shortcut for PC menu",
+        "sc_0": "LT + R3 (Can overlap sniper zoom)",
+        "sc_1": "View + Menu together",
+        "sc_2": "Keyboard only (Insert)",
+        "pr_auto": "Automatic",
+        "pr_keyboard": "Keyboard & mouse",
+        "pr_playstation": "PlayStation",
+        "pr_xbox": "Xbox",
+        "pr_controller": "Connected controller",
+        "ov_fps": "FPS",
+        "ov_frametime": "Frametime (ms)",
+        "ov_upscaler": "Upscaler / FG",
+        "ov_gpu": "GPU & load",
+        "ov_cpu": "Game CPU",
+        "ov_ram": "RAM",
+        "ov_vram": "VRAM",
+        "ov_scale": "Overlay font scale",
+        "ov_opacity": "Background opacity",
+        "ov_corner": "Corner",
+        "ov_layout": "Layout",
+        "ov_c0": "Top left",
+        "ov_c1": "Top right",
+        "ov_c2": "Bottom left",
+        "ov_c3": "Bottom right",
+        "ov_l0": "One line",
+        "ov_l1": "Stacked (one per line)",
+        "tri_auto": "Auto",
+        "tri_on": "On",
+        "tri_off": "Off",
+        "hw_GOW3_SUBGROUP_PIN": "Shader subgroup pinning",
+        "hw_GOW3_ON_DEMAND_PIPELINES": "On-demand pipeline compilation",
+        "hw_GOW3_PRESENT_SKIP_CLEAR": "Skip redundant Present clear",
+        "hw_GOW3_READBACK_WAKE": "Fast GPU readback wake",
+        "open_advanced_debug": "Open Advanced Diagnostics (Live Toggles & Startup Env)…",
+        "controls_card_hint": "Customize DualShock 4 mappings, keyboard bindings, mouse sensitivity, and controller rumble test.",
+        "version_label": "Installed version",
+        "no_shortcuts_linux": "On Linux launch ./TLOU-Launcher or ./TLOU-Game directly.",
+        "fork_desc": (
+            "The Last of Us Remastered PC Port designed for NVIDIA, AMD, and Intel systems on Windows and Linux.\n\n"
+            "• AMD FSR 3.1 Super Resolution & Frame Generation (Optical Flow) with anti-hitch pacing.\n"
+            "• NVIDIA DLSS Super Resolution & DLSS Frame Generation (DLSS-G) inheriting low-latency frames_queued=1 & anti-stutter safeguards.\n"
+            "• Native-resolution pre-composite HUD, reticle, and intro splashes (zero upscaler/FG smear on UI).\n"
+            "• Automatic hardware profile detection, object motion vectors & offline shader cache warmup."
+        ),
+        "credits_title": "Original Port & Tools Credits",
+        "credits_body": (
+            "• Original port: ravencaio/tlou-remastered-pc (built on shadPS4 video core)\n"
+            "• Integrated technologies: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
+            "• Base Launcher & Updater: Uncharted PC Port (BilalReloaded) / RecompLauncher"
+        ),
+    },
+    "pt": {
+        "nav_overview": "Início",
+        "nav_graphics": "Gráficos & Escala",
+        "nav_lighting": "Iluminação & FX",
+        "nav_optimizations": "Otimizações",
+        "nav_controls": "Overlay & Controle",
+        "nav_files": "Pastas & Info",
+        "card_hardware": "Hardware Detectado e Configuração Ideal",
+        "hw_auto_desc": "Detecta GPU, VRAM, CPU, RAM e sistema em qualquer PC para aplicar os ajustes recomendados.",
+        "hw_apply_btn": "Detectar e aplicar melhor config",
+        "hw_applied": "Configuração ideal aplicada para {}",
+        "hw_tier_high": "Topo de Linha",
+        "hw_tier_mid": "Intermediária",
+        "hw_tier_entry": "Eficiência / Integrada",
+        "hw_tuning_note": "Ajuste automático ativo para {} ({})",
+        "card_quick": "Ajustes Rápidos",
+        "card_display": "Tela e Sincronização",
+        "card_upscaling": "Upscaling Temporal, DLSS / XeSS & FrameGen",
+        "card_rcas": "FSR 1 Espacial & Nitidez RCAS (3D Isolado)",
+        "card_memory": "Memória de Vídeo, Filtragem e Sombras",
+        "card_lighting": "Iluminação e Sombras Avançadas",
+        "card_distance": "Distância de Desenho (Experimental)",
+        "card_post": "Efeitos de Pós-Processamento",
+        "card_cache": "Cache de Shaders e Pré-compilação",
+        "card_runtime": "Runtime, CPU e Leituras de GPU",
+        "card_hw_tuning": "Otimizações do Port e Drivers",
+        "card_startup": "Opções de Inicialização (Avançado)",
+        "card_live": "Toggles ao Vivo (Sem Reiniciar)",
+        "card_overlay": "Overlay de Desempenho no Jogo (Insert / LT+R3)",
+        "card_overlay_items": "Métricas Visíveis",
+        "card_controls": "Controles e Correções de Gameplay",
+        "card_folders": "Pastas do Jogo, Saves e Cache",
+        "card_fork": "Sobre o Port e Créditos",
+        "stat_game": "Estado do Jogo",
+        "stat_pipeline": "Pipeline Ativo",
+        "stat_cache": "Cache de Shaders",
+        "stat_hardware": "Hardware",
+        "game_ok_short": "Update v1.11 pronto",
+        "game_warn_short": "Falta Update v1.11",
+        "game_missing_short": "Arquivos do jogo ausentes",
+        "cache_empty_short": "Cache vazio",
+        "cache_files_fmt": "{files} arquivos · {mib:.1f} MiB",
+        "cache_dirs_fmt": "{entries} dirs · {files} arquivos · {mib:.1f} MiB",
+        "frames_queued": "Quadros na fila (Latência)",
+        "fq_1": "1 (Baixa latência · Recomendado)",
+        "fq_2": "2 (Estável · Um pouco mais de atraso)",
+        "fq_0": "Sem limite",
+        "live_resolution": "Troca de resolução/qualidade ao vivo",
+        "lr_0": "Ao iniciar (Patch · Mais rápido)",
+        "lr_auto": "Automático (GPU forte)",
+        "lr_1": "Ao vivo (Experimental)",
+        "object_motion": "Vetores de movimento de objetos",
+        "object_motion_info": "Rastreia personagens e objetos móveis separadamente da câmera para evitar ghosting no FSR 3.1 e FrameGen.",
+        "fsr1": "Upscaling espacial FSR 1 (EASU)",
+        "fsr1_info": "Aplica FSR 1 EASU quando a imagem é menor que a janela ou em menus 2D.",
+        "rcas": "Nitidez RCAS (Isolada da UI)",
+        "rcas_info": "Aplica nitidez RCAS somente na cena 3D antes de compor a UI/HUD em resolução nativa.",
+        "rcas_strength": "Intensidade RCAS",
+        "sharpen": "Nitidez do Upscaler Temporal",
+        "sharpen_info": "Ativa a nitidez integrada do FSR 3 / FSR 4 / DLSS / XeSS.",
+        "sharpness": "Força da nitidez temporal",
+        "jitter": "Jitter temporal subpixel",
+        "jitter_info": "Deslocamento subpixel usado na reconstrução temporal.",
+        "reactive": "Máscara reativa FSR",
+        "reactive_info": "Marca transparências/partículas (desligado por padrão no TLOU).",
+        "fade_distance": "Distância de surgimento dos objetos",
+        "sun_shadow_distance": "Distância das sombras do sol",
+        "light_shadow_distance": "Distância das sombras das luzes",
+        "stale_readback": "Leitura GPU sem esperar",
+        "stale_readback_info": "Grande ganho de FPS evitando esperas CPU-GPU.",
+        "deferred_readback": "Readbacks de GPU adiados",
+        "deferred_readback_info": "Menos pausas de sincronização de leitura da GPU.",
+        "post_all_on": "Ligar todos",
+        "post_all_off": "Modo FPS (Desligar todos)",
+        "open_controls_editor": "Abrir Editor Visual DS4, Teclado e Mouse…",
+        "open_folder": "Abrir pasta",
+        "create_shortcut": "Criar atalho",
+        "shortcut_ok": "Atalhos criados ao lado do executável.",
+        "shortcut_na": "Disponível apenas em pacotes Windows.",
+        "aim_assist": "Assistência de mira",
+        "flashlight_fix": "Lanterna nunca falha",
+        "vibration": "Vibração do controle",
+        "prompts": "Ícones dos botões",
+        "menu_shortcut": "Atalho do controle para menu PC",
+        "sc_0": "LT + R3",
+        "sc_1": "View + Menu juntos",
+        "sc_2": "Apenas teclado (Insert)",
+        "pr_auto": "Automático",
+        "pr_keyboard": "Teclado e mouse",
+        "pr_playstation": "PlayStation",
+        "pr_xbox": "Xbox",
+        "pr_controller": "Do controle conectado",
+        "ov_fps": "FPS",
+        "ov_frametime": "Frametime (ms)",
+        "ov_upscaler": "Upscaler / FG",
+        "ov_gpu": "GPU e uso",
+        "ov_cpu": "CPU do jogo",
+        "ov_ram": "RAM",
+        "ov_vram": "VRAM",
+        "ov_scale": "Tamanho da fonte do overlay",
+        "ov_opacity": "Opacidade do fundo",
+        "ov_corner": "Canto",
+        "ov_layout": "Layout",
+        "ov_c0": "Superior esquerdo",
+        "ov_c1": "Superior direito",
+        "ov_c2": "Inferior esquerdo",
+        "ov_c3": "Inferior direito",
+        "ov_l0": "Uma linha",
+        "ov_l1": "Empilhado (um por linha)",
+        "tri_auto": "Auto",
+        "tri_on": "On",
+        "tri_off": "Off",
+        "hw_GOW3_SUBGROUP_PIN": "Alinhamento de subgroup de shaders",
+        "hw_GOW3_ON_DEMAND_PIPELINES": "Compilação de pipelines sob demanda",
+        "hw_GOW3_PRESENT_SKIP_CLEAR": "Pular limpeza redundante no Present",
+        "hw_GOW3_READBACK_WAKE": "Despertar rápido em readbacks de GPU",
+        "open_advanced_debug": "Abrir Diagnóstico Avançado (Toggles ao Vivo & Env)…",
+        "controls_card_hint": "Configure botões do DualShock 4, atalhos de teclado, sensibilidade do mouse e teste de vibração.",
+        "version_label": "Versão instalada",
+        "no_shortcuts_linux": "No Linux execute ./TLOU-Launcher ou ./TLOU-Game diretamente.",
+        "fork_desc": (
+            "Port para PC de The Last of Us Remastered projetado para sistemas NVIDIA, AMD e Intel em Windows e Linux.\n\n"
+            "• AMD FSR 3.1 Super Resolution & Frame Generation (Optical Flow) com pacing anti-engasgos.\n"
+            "• NVIDIA DLSS Super Resolution & DLSS Frame Generation (DLSS-G) com baixa latência (frames_queued=1).\n"
+            "• Composição pré-UI/HUD, mira e telas de intro em resolução nativa.\n"
+            "• Detecção automática de hardware, vetores de movimento de objetos e pré-compilação de shaders."
+        ),
+        "credits_title": "Créditos do Port Original e Ferramentas",
+        "credits_body": (
+            "• Port original: ravencaio/tlou-remastered-pc (baseado no video core do shadPS4)\n"
+            "• Tecnologias integradas: AMD FidelityFX SDK (FSR 1 / 3.1 / RCAS), NVIDIA NGX DLSS / DLSS-G Bridge (IFreemz), Intel XeSS\n"
+            "• Launcher & Updater base: Uncharted PC Port (BilalReloaded) / RecompLauncher"
+        ),
+    },
+}
+
+
+def available_upscalers(ini):
+    upscalers = dict(UPSCALERS)
+    if (ROOT / "gow3_pc/fsr4_shaders").is_dir() or ini.get("upscaler") in ("fsr4", "fsr411"):
+        upscalers = {"off": "off", "FSR 3": "fsr3", **EXTRA_UPSCALERS, "TAA": "taa", "DLSS": "dlss", "XeSS": "xess"}
+    has_xess = (ROOT / "gow3_pc/out/libxess.dll").is_file() or (ROOT / "gow3_pc/out/libxess.so").is_file()
+    if not has_xess and ini.get("upscaler") != "xess":
+        upscalers.pop("XeSS", None)
+    return upscalers
+
+
+def _parse_vulkaninfo_gpus():
+    """Returns detected non-CPU Vulkan GPUs via vulkaninfo --summary (fast)."""
+    vk_bin = shutil.which("vulkaninfo")
+    if not vk_bin:
+        return []
+    try:
+        res = subprocess.run([vk_bin, "--summary"], capture_output=True, text=True, timeout=2.0)
+        if res.returncode != 0:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+    gpus, cur = [], None
+    for raw in res.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("GPU") and line.endswith(":"):
+            if cur:
+                gpus.append(cur)
+            cur = {}
+        elif "=" in line and cur is not None:
+            k, v = [p.strip() for p in line.split("=", 1)]
+            cur[k] = v
+    if cur:
+        gpus.append(cur)
+    parsed = []
+    for g in gpus:
+        dt = g.get("deviceType", "")
+        if "PHYSICAL_DEVICE_TYPE_CPU" in dt:
+            continue
+        vid = g.get("vendorID", "").lower()
+        name = g.get("deviceName", "").strip()
+        if not name or "llvmpipe" in name.lower() or "lavapipe" in name.lower():
+            continue
+        vendor = "nvidia" if "10de" in vid else ("amd" if "1002" in vid else ("intel" if "8086" in vid else "other"))
+        dev_type = "discrete" if "DISCRETE" in dt else ("integrated" if "INTEGRATED" in dt else "unknown")
+        parsed.append({"name": name, "vendor": vendor, "device_type": dev_type, "vram_gb": 0.0, "driver": g.get("driverName", "")})
+    return parsed
+
+
+def _infer_vram_gb(name, vendor, device_type, ram_gb):
+    up = name.upper()
+    hints = (
+        ("5090", 32.0), ("4090", 24.0), ("3090", 24.0), ("7900 XTX", 24.0), ("7900 XT", 20.0),
+        ("5080", 16.0), ("4080", 16.0), ("4070 TI SUPER", 16.0), ("6950", 16.0), ("6900", 16.0),
+        ("6800", 16.0), ("7800 XT", 16.0), ("7600 XT", 16.0), ("4060 TI 16", 16.0), ("A770", 16.0),
+        ("5070 TI", 16.0), ("5070", 12.0), ("4070", 12.0), ("3080 TI", 12.0), ("3080", 10.0),
+        ("3060 12", 12.0), ("3060", 12.0), ("6750", 12.0), ("6700 XT", 12.0), ("7700 XT", 12.0), ("B580", 12.0),
+        ("4060", 8.0), ("3070", 8.0), ("3060 TI", 8.0), ("2080", 8.0), ("2070", 8.0),
+        ("6650", 8.0), ("6600", 8.0), ("7600", 8.0), ("A750", 8.0), ("A580", 8.0), ("RX 580", 8.0), ("1070", 8.0), ("1080", 8.0),
+        ("3050", 6.0), ("4050", 6.0), ("2060", 6.0), ("1660", 6.0), ("A380", 6.0),
+        ("1650", 4.0), ("1050 TI", 4.0), ("6500", 4.0), ("6400", 4.0), ("5500", 4.0), ("1050", 2.0), ("1030", 2.0),
+    )
+    for token, vram in hints:
+        if token in up:
+            return vram
+    if device_type == "integrated" and ram_gb > 0:
+        return round(min(4.0, max(1.0, ram_gb / 4.0)), 1)
+    return 0.0
+
+
+def _classify_gpu(name, vendor, device_type, vram_gb, ram_gb, cpus):
+    up = name.upper()
+    high_tokens = (
+        "5090", "5080", "5070", "4090", "4080", "4070", "4060 TI", "3090", "3080", "3070", "3060 TI",
+        "7900", "7800", "7700", "6950", "6900", "6800", "6750", "6700 XT", "A770", "A750", "B580",
+    )
+    mid_tokens = (
+        "5060", "4060", "4050", "3060", "3050", "2080", "2070", "2060", "1660", "1080", "1070",
+        "7600", "6650", "6600", "5700", "5600", "RX 590", "RX 580", "A580", "A380",
+    )
+    igpu_tokens = (
+        "UHD", "IRIS", "HD GRAPHICS", "ADL GT", "RPL", "MTL", "VEGA", "610M", "660M", "680M",
+        "740M", "760M", "780M", "880M", "890M", "RAPHAEL", "RENOIR", "CEZANNE", "BARCELO",
+    )
+    rtx_dlss = vendor == "nvidia" and "RTX" in up
+    rtx_fg = vendor == "nvidia" and any(k in up for k in ("RTX 40", "RTX 50", "RTX PRO 50"))
+    is_igpu = device_type == "integrated" or any(t in up for t in igpu_tokens)
+    if not is_igpu and (any(t in up for t in high_tokens) or (device_type == "discrete" and vram_gb >= 8.0 and not any(t in up for t in mid_tokens))):
+        tier = "high" if ram_gb >= 12 else "mid"
+    elif not is_igpu and (any(t in up for t in mid_tokens) or (device_type == "discrete" and vram_gb >= 4.0)):
+        tier = "mid" if ram_gb >= 8 else "entry"
+    elif device_type == "discrete" and vram_gb >= 4.0 and "1050" not in up and "1030" not in up:
+        tier = "mid"
+    else:
+        tier = "entry"
+    strong_entry = tier == "entry" and (any(t in up for t in ("IRIS", "ARC", "680M", "780M", "880M", "890M", "1650", "1050 TI")) or (ram_gb >= 16 and cpus >= 8))
+    return tier, rtx_dlss, rtx_fg, is_igpu, strong_entry
+
+
+def detect_hardware_profile():
+    """Cross-platform neutral hardware profiler (Windows/Linux, NVIDIA/AMD/Intel)."""
+    os_name = "Windows" if sys.platform == "win32" else "Linux"
+    cpus = os.cpu_count() or 4
+    cpu_name = ""
+    ram_gb = 0
+    gpus = []
+
+    if sys.platform == "win32":
+        cpu_name = os.environ.get("PROCESSOR_IDENTIFIER", "")
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                cpu_name = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+        except Exception:
+            pass
+        try:
+            class _MEM(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = _MEM(dwLength=ctypes.sizeof(_MEM))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                ram_gb = round(m.ullTotalPhys / (1024 ** 3))
+        except Exception:
+            pass
+        try:
+            import winreg
+            cls_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_path) as root_k:
+                for idx in range(20):
+                    try:
+                        sub_name = winreg.EnumKey(root_k, idx)
+                        if not sub_name.isdigit():
+                            continue
+                        with winreg.OpenKey(root_k, sub_name) as sk:
+                            desc = str(winreg.QueryValueEx(sk, "DriverDesc")[0]).strip()
+                            if not desc or any(bad in desc.lower() for bad in ("microsoft basic", "virtual", "remote", "parsec")):
+                                continue
+                            vram_b = 0
+                            try:
+                                raw_m = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")[0]
+                                if isinstance(raw_m, int):
+                                    vram_b = raw_m
+                            except OSError:
+                                pass
+                            dl = desc.lower()
+                            vendor = "nvidia" if "nvidia" in dl or "geforce" in dl or "quadro" in dl else (
+                                "amd" if "amd" in dl or "radeon" in dl else ("intel" if "intel" in dl else "other")
+                            )
+                            dev_type = "integrated" if any(t in dl for t in ("uhd", "iris", "hd graphics", "vega", "radeon(tm) graphics")) else "discrete"
+                            gpus.append({
+                                "name": desc, "vendor": vendor, "device_type": dev_type,
+                                "vram_gb": round(vram_b / (1024 ** 3), 1) if vram_b > 0 else 0.0,
+                                "driver": "",
+                            })
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        if not gpus:
+            gpus = _parse_vulkaninfo_gpus()
+    else:
+        try:
+            for line in Path("/proc/cpuinfo").read_text(encoding="ascii", errors="ignore").splitlines():
+                if line.startswith("model name") and ":" in line:
+                    cpu_name = line.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    ram_gb = round(int(line.split()[1]) / (1024 * 1024))
+                    break
+        except OSError:
+            pass
+        gpus = _parse_vulkaninfo_gpus()
+        amd_vram = 0.0
+        try:
+            for vf in Path("/sys/class/drm").glob("card*/device/mem_info_vram_total"):
+                amd_vram = max(amd_vram, round(int(vf.read_text(encoding="ascii").strip()) / (1024 ** 3), 1))
+        except (OSError, ValueError):
+            pass
+        nv_smi = shutil.which("nvidia-smi")
+        if nv_smi:
+            try:
+                out = subprocess.run(
+                    [nv_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=1.5
+                )
+                if out.returncode == 0 and out.stdout.strip():
+                    for row in out.stdout.strip().splitlines():
+                        parts = [p.strip() for p in row.split(",")]
+                        nv_name = parts[0]
+                        nv_gb = round(float(parts[1]) / 1024.0, 1) if len(parts) > 1 and parts[1].replace(".", "", 1).isdigit() else 0.0
+                        matched = next((g for g in gpus if g["vendor"] == "nvidia"), None)
+                        if matched:
+                            matched["vram_gb"] = max(matched["vram_gb"], nv_gb)
+                        else:
+                            gpus.append({"name": nv_name, "vendor": "nvidia", "device_type": "discrete", "vram_gb": nv_gb, "driver": "nvidia"})
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        for g in gpus:
+            if g["vendor"] == "amd" and amd_vram > 0 and g["vram_gb"] == 0:
+                g["vram_gb"] = amd_vram
+        if not gpus:
+            vendors = set()
+            try:
+                for vf in Path("/sys/class/drm").glob("card*/device/vendor"):
+                    vendors.add(vf.read_text(encoding="ascii", errors="ignore").strip().lower())
+            except OSError:
+                pass
+            if "0x10de" in vendors:
+                gpus.append({"name": "NVIDIA GPU", "vendor": "nvidia", "device_type": "discrete", "vram_gb": 0.0, "driver": ""})
+            elif "0x1002" in vendors:
+                gpus.append({"name": "AMD Radeon", "vendor": "amd", "device_type": "discrete" if amd_vram >= 4 else "unknown", "vram_gb": amd_vram, "driver": ""})
+            elif "0x8086" in vendors:
+                gpus.append({"name": "Intel Graphics", "vendor": "intel", "device_type": "integrated", "vram_gb": 0.0, "driver": ""})
+
+    if not gpus:
+        gpus = [{"name": "Vulkan GPU", "vendor": "other", "device_type": "unknown", "vram_gb": 0.0, "driver": ""}]
+
+    best = None
+    best_score = (-1, -1, -1.0)
+    for g in gpus:
+        vgb = g["vram_gb"] or _infer_vram_gb(g["name"], g["vendor"], g["device_type"], ram_gb)
+        tier, rtx_dlss, rtx_fg, is_igpu, strong_entry = _classify_gpu(g["name"], g["vendor"], g["device_type"], vgb, ram_gb, cpus)
+        tier_rank = {"high": 3, "mid": 2, "entry": 1}[tier]
+        disc_rank = 1 if (g["device_type"] == "discrete" and not is_igpu) else 0
+        score = (disc_rank, tier_rank, vgb)
+        if score > best_score:
+            best_score = score
+            best = {
+                **g, "vram_gb": vgb, "tier": tier, "dlss_capable": rtx_dlss, "rtx_framegen": rtx_fg,
+                "is_igpu": is_igpu, "strong_entry": strong_entry,
+            }
+
+    intel_linux = bool(gow3_data is not None and gow3_data.is_intel_only_linux())
+    return {
+        "os": os_name, "cpus": cpus, "cpu_name": cpu_name, "ram_gb": ram_gb,
+        "gpu": best["name"], "vendor": best["vendor"], "device_type": best["device_type"],
+        "vram_gb": best["vram_gb"], "tier": best["tier"], "dlss_capable": best["dlss_capable"],
+        "rtx_framegen": best["rtx_framegen"], "is_igpu": best["is_igpu"],
+        "strong_entry": best["strong_entry"], "intel_linux": intel_linux,
+    }
+
+
+def detect_hardware_summary():
+    """Compatibility wrapper returning hardware profile fields."""
+    return detect_hardware_profile()
+
+
+def recommend_hardware_config(hw, upscalers=None, current_ini=None):
+    """Computes the optimal TLOU ini + launcher switches for the detected hardware."""
+    upscalers = upscalers or available_upscalers(current_ini or {})
+    current_ini = current_ini or {}
+    dlss_ok = "DLSS" in upscalers
+    fsr3_ok = "FSR 3" in upscalers
+    rtx_dlss = dlss_ok and hw.get("dlss_capable", False)
+    rtx_fg = dlss_ok and hw.get("rtx_framegen", False)
+    tier = hw["tier"]
+    vram = hw.get("vram_gb", 0.0)
+    ram = hw.get("ram_gb", 16)
+
+    if tier == "high":
+        res = current_ini.get("output_res", "1920x1080")
+        if res not in ("2560x1440", "3840x2160"):
+            res = "1920x1080"
+        up = "dlss" if rtx_dlss else ("fsr3" if fsr3_ok else "taa")
+        fg = 1 if (rtx_fg or fsr3_ok) else 0
+        fg_mode = "dlss" if rtx_fg else "auto"
+        ini = {
+            "display_mode": "borderless", "output_res": res, "fps_limit": "60",
+            "upscaler": up, "preset": "1", "frame_gen": fg, "frame_gen_mode": fg_mode,
+            "frames_queued": "1", "live_resolution": "0", "object_motion": 1, "jitter": 1,
+            "reactive": 0, "sharpen": 1, "sharpness": "0.25", "fsr1": 1, "rcas": 1,
+            "rcas_strength": 30, "anisotropic_filter": "16", "fire_shadows": 1,
+            "deferred_readback": 1, "stale_readback": 1,
+        }
+        sw = {"pro_shadows": True, "ambient_half": False, "quarter_depth": False,
+              "low_vram": "off", "volumetric_rays": True, "background_shaders": True, "job_sleep": True}
+    elif tier == "mid":
+        up = "dlss" if rtx_dlss else ("fsr3" if fsr3_ok else "taa")
+        preset = "1" if (vram >= 8.0 or up == "dlss") else "2"
+        fg = 1 if (rtx_fg or fsr3_ok) else 0
+        fg_mode = "dlss" if rtx_fg else "auto"
+        low_vram = "on" if (0.0 < vram <= 3.5) else "auto"
+        ini = {
+            "display_mode": "borderless", "output_res": "1920x1080", "fps_limit": "60",
+            "upscaler": up, "preset": preset, "frame_gen": fg, "frame_gen_mode": fg_mode,
+            "frames_queued": "1", "live_resolution": "0", "object_motion": 1, "jitter": 1,
+            "reactive": 0, "sharpen": 1, "sharpness": "0.30", "fsr1": 1, "rcas": 1,
+            "rcas_strength": 35, "anisotropic_filter": "8", "fire_shadows": 0,
+            "deferred_readback": 1, "stale_readback": 1,
+        }
+        sw = {"pro_shadows": bool(vram >= 6.0), "ambient_half": True, "quarter_depth": bool(vram < 6.0),
+              "low_vram": low_vram, "volumetric_rays": False, "background_shaders": True, "job_sleep": True}
+    else:
+        up = "dlss" if rtx_dlss else ("fsr3" if fsr3_ok else "taa")
+        preset = "3" if hw.get("strong_entry") else "4"
+        fg = 1 if (fsr3_ok or rtx_fg) else 0
+        low_vram = "on" if (ram <= 8 or (0.0 < vram <= 3.5)) else "auto"
+        ini = {
+            "display_mode": "borderless", "output_res": "1280x720", "fps_limit": "60",
+            "upscaler": up, "preset": preset, "frame_gen": fg, "frame_gen_mode": "auto",
+            "frames_queued": "1", "live_resolution": "0", "object_motion": 1, "jitter": 1,
+            "reactive": 0, "sharpen": 1, "sharpness": "0.35", "fsr1": 1, "rcas": 1,
+            "rcas_strength": 35, "anisotropic_filter": "4", "fire_shadows": 0,
+            "deferred_readback": 1, "stale_readback": 1,
+        }
+        sw = {"pro_shadows": False, "ambient_half": True, "quarter_depth": True,
+              "low_vram": low_vram, "volumetric_rays": False, "background_shaders": True, "job_sleep": True}
+    return ini, sw
+
+
+def format_hw_spec(hw):
+    vram_s = f" · {hw['vram_gb']:.0f} GB VRAM" if hw.get("vram_gb", 0) >= 1 else ""
+    return f"{hw['gpu']}{vram_s} · {hw['cpus']} CPU · {hw['ram_gb']} GB RAM · {hw['os']}"
+
+
+def cache_stats(folder):
+    """Total size (MiB) and file count for CUSA00552* shader cache entries."""
+    entries = cache_entries(folder)
+    total_bytes = 0
+    files = 0
+    for entry in entries:
+        if entry.is_file():
+            try:
+                total_bytes += entry.stat().st_size
+                files += 1
+            except OSError:
+                pass
+        elif entry.is_dir():
+            try:
+                for p in entry.rglob("*"):
+                    if p.is_file():
+                        total_bytes += p.stat().st_size
+                        files += 1
+            except OSError:
+                pass
+    return {"entries": len(entries), "files": files, "mib": total_bytes / (1024 * 1024)}
+
+
+class FontEngine:
+    """Crisp TrueType renderer via Pillow (solving Linux bundled Tk's bitmap-only 'fixed' font)."""
+
+    def __init__(self):
+        self.pil = False
+        self.has_tk_ttf = False
+        self.paths = {}
+        self._fonts = {}
+        self._photos = {}
+        try:
+            self.has_tk_ttf = len(tkfont.families()) > 4
+        except tk.TclError:
+            self.has_tk_ttf = False
+        try:
+            from PIL import Image, ImageDraw, ImageFont, ImageTk
+            self.Image = Image
+            self.ImageDraw = ImageDraw
+            self.ImageFont = ImageFont
+            self.ImageTk = ImageTk
+            self._discover()
+            self.pil = bool(self.paths)
+        except ImportError:
+            pass
+
+    def _discover(self):
+        if sys.platform == "win32":
+            win = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+            candidates = {
+                "regular": [win / "segoeui.ttf", win / "arial.ttf"],
+                "semibold": [win / "seguisb.ttf", win / "segoeuib.ttf", win / "arialbd.ttf"],
+                "bold": [win / "segoeuib.ttf", win / "arialbd.ttf"],
+                "mono": [win / "consola.ttf", win / "cour.ttf"],
+            }
+        else:
+            candidates = {
+                "regular": [
+                    Path("/usr/share/fonts/TTF/OpenSans-Regular.ttf"),
+                    Path("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf"),
+                    Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+                    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+                    Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"),
+                ],
+                "semibold": [
+                    Path("/usr/share/fonts/TTF/OpenSans-SemiBold.ttf"),
+                    Path("/usr/share/fonts/TTF/OpenSans-Bold.ttf"),
+                    Path("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf"),
+                ],
+                "bold": [
+                    Path("/usr/share/fonts/TTF/OpenSans-Bold.ttf"),
+                    Path("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+                    Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf"),
+                ],
+                "mono": [
+                    Path("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
+                    Path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+                    Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+                ],
+            }
+        for weight, paths in candidates.items():
+            for path in paths:
+                if path.is_file():
+                    self.paths[weight] = str(path)
+                    break
+        if "regular" in self.paths:
+            self.paths.setdefault("semibold", self.paths["regular"])
+            self.paths.setdefault("bold", self.paths["semibold"])
+            self.paths.setdefault("mono", self.paths["regular"])
+
+    def font(self, weight="regular", size=13):
+        key = (weight, size)
+        if key not in self._fonts:
+            path = self.paths.get(weight) or self.paths.get("regular")
+            try:
+                self._fonts[key] = self.ImageFont.truetype(path, size)
+            except Exception:
+                self._fonts[key] = self.ImageFont.load_default()
+        return self._fonts[key]
+
+    @staticmethod
+    def rgba(hex_color, alpha=255):
+        h = hex_color.lstrip("#")
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
+
+    def wrap_lines(self, draw, text, fnt, max_width):
+        if max_width <= 0:
+            return text.splitlines() or [""]
+        lines = []
+        for para in (text or "").splitlines() or [""]:
+            if not para:
+                lines.append("")
+                continue
+            cur = ""
+            for word in para.split(" "):
+                cand = word if not cur else f"{cur} {word}"
+                if draw.textlength(cand, font=fnt) <= max_width:
+                    cur = cand
+                else:
+                    if cur:
+                        lines.append(cur)
+                    cur = word
+            if cur:
+                lines.append(cur)
+        return lines or [""]
+
+    def text_photo(self, text, weight="regular", size=13, fg=TEXT, bg=CARD_BG, wrap=0, align="left", pad_y=2):
+        fnt = self.font(weight, size)
+        probe = self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
+        lines = self.wrap_lines(probe, text, fnt, wrap)
+        widths = [max(1, int(math.ceil(probe.textlength(line, font=fnt)))) for line in lines]
+        bbox = probe.textbbox((0, 0), "Ágy|", font=fnt)
+        line_h = max(size + 3, (bbox[3] - bbox[1]) + 4)
+        w = max(4, (max(widths) if align == "left" else max(wrap, max(widths))) + 4)
+        h = max(line_h + pad_y * 2, len(lines) * line_h + pad_y * 2)
+        im = self.Image.new("RGBA", (w, h), self.rgba(bg))
+        draw = self.ImageDraw.Draw(im)
+        fg_c = self.rgba(fg)
+        y = pad_y - bbox[1] + 1
+        for line, lw in zip(lines, widths):
+            x = 1 if align == "left" else ((w - lw) // 2 if align == "center" else max(1, w - lw - 1))
+            draw.text((x, y), line, font=fnt, fill=fg_c)
+            y += line_h
+        return self.ImageTk.PhotoImage(im)
+
+    def pill_button_photo(self, width, height, text, bg_fill, fg_color, border_color=None,
+                          radius=10, weight="semibold", size=13, outer_bg=BG):
+        scale = 2
+        sw, sh = width * scale, height * scale
+        im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
+        draw = self.ImageDraw.Draw(im)
+        b_col = self.rgba(border_color) if border_color else None
+        draw.rounded_rectangle((1, 1, sw - 2, sh - 2), radius=radius * scale,
+                               fill=self.rgba(bg_fill), outline=b_col, width=scale if b_col else 0)
+        fnt = self.font(weight, size * scale)
+        tw = draw.textlength(text, font=fnt)
+        bbox = draw.textbbox((0, 0), text, font=fnt)
+        th = bbox[3] - bbox[1]
+        tx = (sw - tw) / 2
+        ty = (sh - th) / 2 - bbox[1]
+        draw.text((tx, ty), text, font=fnt, fill=self.rgba(fg_color))
+        out = im.resize((width, height), self.Image.LANCZOS)
+        return self.ImageTk.PhotoImage(out)
+
+    def sidebar_item_photo(self, width, height, icon_kind, label, active, hover, outer_bg=SIDEBAR_BG):
+        scale = 2
+        sw, sh = width * scale, height * scale
+        im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
+        draw = self.ImageDraw.Draw(im)
+        if active:
+            draw.rounded_rectangle((2, 2, sw - 4, sh - 4), radius=10 * scale,
+                                   fill=self.rgba("#1a2232"), outline=self.rgba("#2f3b52"), width=2)
+            draw.rounded_rectangle((2, 10 * scale, 5 * scale, sh - 10 * scale), radius=3,
+                                   fill=self.rgba(ACCENT))
+        elif hover:
+            draw.rounded_rectangle((2, 2, sw - 4, sh - 4), radius=10 * scale,
+                                   fill=self.rgba("#141925"))
+        col = self.rgba(ACCENT if active else (TEXT if hover else MUTED))
+        ix, iy = 22 * scale, sh // 2
+        s = 7 * scale
+        if icon_kind == "home":
+            draw.polygon([(ix, iy - s), (ix + s, iy - 1), (ix + s - 3, iy - 1), (ix + s - 3, iy + s),
+                          (ix - s + 3, iy + s), (ix - s + 3, iy - 1), (ix - s, iy - 1)], outline=col, width=3)
+        elif icon_kind == "gfx":
+            draw.rounded_rectangle((ix - s, iy - s + 2, ix + s, iy + s - 2), radius=4, outline=col, width=3)
+            draw.line((ix - 4, iy + s + 3, ix + 4, iy + s + 3), fill=col, width=3)
+        elif icon_kind == "sun":
+            draw.ellipse((ix - 5 * scale, iy - 5 * scale, ix + 5 * scale, iy + 5 * scale), outline=col, width=3)
+            for dx, dy in ((0, -s - 2), (0, s + 2), (-s - 2, 0), (s + 2, 0)):
+                draw.line((ix + dx * 0.65, iy + dy * 0.65, ix + dx, iy + dy), fill=col, width=3)
+        elif icon_kind == "bolt":
+            draw.polygon([(ix + 2, iy - s - 2), (ix - s + 3, iy + 2), (ix, iy + 2),
+                          (ix - 2, iy + s + 2), (ix + s - 3, iy - 2), (ix, iy - 2)], outline=col, width=3)
+        elif icon_kind == "pad":
+            draw.rounded_rectangle((ix - s - 2, iy - s + 3, ix + s + 2, iy + s - 3), radius=6, outline=col, width=3)
+            draw.ellipse((ix - 6, iy - 2, ix - 2, iy + 2), fill=col)
+            draw.ellipse((ix + 2, iy - 2, ix + 6, iy + 2), fill=col)
+        else:
+            draw.rounded_rectangle((ix - s, iy - s + 2, ix + s, iy + s - 2), radius=4, outline=col, width=3)
+            draw.line((ix - s, iy - 3, ix, iy - 3), fill=col, width=3)
+        fnt = self.font("semibold" if active else "regular", 13 * scale)
+        bbox = draw.textbbox((0, 0), label, font=fnt)
+        ty = (sh - (bbox[3] - bbox[1])) / 2 - bbox[1]
+        draw.text((40 * scale, ty), label, font=fnt, fill=self.rgba(TEXT if (active or hover) else MUTED))
+        return self.ImageTk.PhotoImage(im.resize((width, height), self.Image.LANCZOS))
+
+    def toggle_photo(self, value, width=44, height=24, bg=CARD_BG):
+        scale = 2
+        sw, sh = width * scale, height * scale
+        im = self.Image.new("RGBA", (sw, sh), self.rgba(bg))
+        draw = self.ImageDraw.Draw(im)
+        r = sh // 2 - 2
+        track = self.rgba(ACCENT) if value else self.rgba("#242c3d")
+        border = self.rgba(ACCENT_HOT) if value else self.rgba("#3a465e")
+        draw.rounded_rectangle((2, 2, sw - 3, sh - 3), radius=r, fill=track, outline=border, width=2)
+        pad = 6
+        diam = sh - pad * 2
+        kx = (sw - pad - diam) if value else pad
+        draw.ellipse((kx, pad, kx + diam, pad + diam), fill=self.rgba("#0b0d12" if value else "#e2e8f0"))
+        return self.ImageTk.PhotoImage(im.resize((width, height), self.Image.LANCZOS))
+
+    def logo_badge_photo(self, game_dir, size=42, bg=SIDEBAR_BG):
+        scale = 2
+        ss = size * scale
+        im = self.Image.new("RGBA", (ss, ss), self.rgba(bg))
+        icon_path = Path(game_dir) / GAME_ICON if game_dir else None
+        if icon_path and icon_path.is_file():
+            try:
+                src = self.Image.open(icon_path).convert("RGBA").resize((ss, ss), self.Image.LANCZOS)
+                mask = self.Image.new("L", (ss, ss), 0)
+                self.ImageDraw.Draw(mask).rounded_rectangle((0, 0, ss - 1, ss - 1), radius=10 * scale, fill=255)
+                im.paste(src, (0, 0), mask)
+                self.ImageDraw.Draw(im).rounded_rectangle((1, 1, ss - 2, ss - 2), radius=10 * scale,
+                                                          outline=self.rgba("#3a455a"), width=2)
+                return self.ImageTk.PhotoImage(im.resize((size, size), self.Image.LANCZOS))
+            except Exception:
+                pass
+        draw = self.ImageDraw.Draw(im)
+        draw.rounded_rectangle((1, 1, ss - 2, ss - 2), radius=10 * scale, fill=self.rgba("#1a2232"),
+                               outline=self.rgba(ACCENT), width=3)
+        fnt = self.font("bold", 14 * scale)
+        tw = draw.textlength("TLOU", font=fnt)
+        bbox = draw.textbbox((0, 0), "TLOU", font=fnt)
+        draw.text(((ss - tw) / 2, (ss - (bbox[3] - bbox[1])) / 2 - bbox[1]), "TLOU",
+                  font=fnt, fill=self.rgba(ACCENT))
+        return self.ImageTk.PhotoImage(im.resize((size, size), self.Image.LANCZOS))
+
+    def hero_banner_photo(self, width, height, game_dir, title_text, subtitle_text, hw_badge=None,
+                          status_badge=None, status_color=OK):
+        im = self.Image.new("RGBA", (width, height), self.rgba(BG))
+        if LAUNCHER_BANNER.is_file():
+            art_path = LAUNCHER_BANNER
+        else:
+            candidates = [Path(game_dir)] if game_dir else []
+            fallback = discover_game_folder(require_eboot=False)
+            if fallback and fallback not in candidates:
+                candidates.append(fallback)
+            art_path = next((f / p for f in candidates if f for p in ART if (f / p).is_file()), None)
+        if art_path is not None:
+            try:
+                art = self.Image.open(art_path).convert("RGBA")
+                scale = max(width / art.width, height / art.height)
+                aw, ah = max(width, round(art.width * scale)), max(height, round(art.height * scale))
+                art = art.resize((aw, ah), self.Image.LANCZOS)
+                top = int((ah - height) * 0.52) if art_path == LAUNCHER_BANNER else (ah - height) // 2
+                art = art.crop((aw - width, top, aw, top + height))
+                grad = self.Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                gd = self.ImageDraw.Draw(grad)
+                for x in range(width):
+                    t = max(0.0, min(1.0, (x - width * 0.14) / (width * 0.56)))
+                    alpha = int(242 * (1.0 - t) + 28 * t)
+                    gd.line((x, 0, x, height), fill=(11, 14, 21, alpha))
+                for y in range(height):
+                    if y > height - 42:
+                        fade = int(220 * (y - (height - 42)) / 42)
+                        gd.line((0, y, width, y), fill=(10, 12, 16, fade))
+                im = self.Image.alpha_composite(art, grad)
+            except Exception:
+                pass
+        else:
+            gd = self.ImageDraw.Draw(im)
+            for x in range(0, width, 3):
+                glow = max(0, int(26 * (1.0 - abs(x - width * 0.78) / (width * 0.42))))
+                gd.line((x, 0, x + 2, height), fill=(224, 159, 62, glow), width=3)
+            for y in range(height):
+                if y > height - 32:
+                    fade = int(220 * (y - (height - 32)) / 32)
+                    gd.line((0, y, width, y), fill=(10, 12, 16, fade))
+        draw = self.ImageDraw.Draw(im)
+        draw.line((0, height - 1, width, height - 1), fill=self.rgba(BORDER), width=1)
+        bf = self.font("semibold", 11)
+        if hw_badge:
+            hw_w = int(draw.textlength(hw_badge, font=bf)) + 22
+            draw.rounded_rectangle((28, 18, 28 + hw_w, 40), radius=10, fill=self.rgba("#141a26", 220),
+                                   outline=self.rgba("#323d52"), width=1)
+            hb = draw.textbbox((0, 0), hw_badge, font=bf)
+            draw.text((28 + 11, 18 + (22 - (hb[3] - hb[1])) / 2 - hb[1]), hw_badge,
+                      font=bf, fill=self.rgba(MUTED))
+        if status_badge:
+            sb_w = int(draw.textlength(status_badge, font=bf)) + 26
+            sx0 = width - 24 - sb_w
+            draw.rounded_rectangle((sx0, 18, sx0 + sb_w, 40), radius=11, fill=self.rgba("#111724", 230),
+                                   outline=self.rgba(status_color, 185), width=1)
+            sbb = draw.textbbox((0, 0), status_badge, font=bf)
+            draw.ellipse((sx0 + 10, 25, sx0 + 18, 33), fill=self.rgba(status_color))
+            draw.text((sx0 + 23, 18 + (22 - (sbb[3] - sbb[1])) / 2 - sbb[1]), status_badge,
+                      font=bf, fill=self.rgba(TEXT))
+        tf = self.font("bold", 28)
+        draw.text((28, 48), "THE LAST OF US", font=tf, fill=self.rgba(TEXT))
+        sf = self.font("semibold", 13)
+        draw.text((30, 84), title_text, font=sf, fill=self.rgba(ACCENT))
+        pf = self.font("regular", 12)
+        lines = self.wrap_lines(draw, subtitle_text, pf, max(240, width - 300))
+        y = 114
+        for line in lines[:2]:
+            draw.text((30, y), line, font=pf, fill=self.rgba("#dbe3ef"))
+            y += 18
+        return self.ImageTk.PhotoImage(im)
+
+
+class CrispLabel(tk.Label):
+    """Label rendered with Pillow TrueType when available, else standard Tk label."""
+
+    def __init__(self, parent, engine, text="", bg=CARD_BG, fg=TEXT, weight="regular", size=13, wrap=0, align="left"):
+        self.engine = engine
+        self._opts = {"text": text, "bg": bg, "fg": fg, "weight": weight, "size": size, "wrap": wrap, "align": align}
+        super().__init__(parent, bg=bg, bd=0, highlightthickness=0, justify=align, anchor="w" if align == "left" else "center")
+        self._render()
+
+    def _render(self):
+        o = self._opts
+        if self.engine and self.engine.pil:
+            self._img = self.engine.text_photo(o["text"], o["weight"], o["size"], o["fg"], o["bg"], o["wrap"], o["align"])
+            self.configure(image=self._img, text="")
+        else:
+            fnt = ("Segoe UI Semibold" if o["weight"] in ("bold", "semibold") else "Segoe UI", max(8, o["size"] - 3))
+            self.configure(image="", text=o["text"], fg=o["fg"], bg=o["bg"], font=fnt,
+                           wraplength=o["wrap"] if o["wrap"] > 0 else 0)
+
+    def set_text(self, text, fg=None, bg=None):
+        changed = text != self._opts["text"] or (fg and fg != self._opts["fg"]) or (bg and bg != self._opts["bg"])
+        if not changed:
+            return
+        self._opts["text"] = text
+        if fg:
+            self._opts["fg"] = fg
+        if bg:
+            self._opts["bg"] = bg
+        self._render()
+
+
+class ModernButton(tk.Label):
+    """Rounded Pillow-rendered CTA or secondary button with .config(state=, text=, bg=) support."""
+
+    def __init__(self, parent, engine, text, command, width=160, height=38, bg=CARD_ALT, fg=TEXT,
+                 hover_bg=None, active_fg=None, border=BORDER, outer_bg=BG, weight="semibold", size=13, radius=10):
+        self.engine = engine
+        self._command = command
+        self._text = text
+        self._btn_w, self._btn_h = width, height
+        self._bg = bg
+        self._fg = fg
+        self._hover_bg = hover_bg or ("#f2b754" if bg == ACCENT else "#242d3f")
+        self._active_fg = active_fg or fg
+        self._border = border
+        self._outer_bg = outer_bg
+        self._weight = weight
+        self._size = size
+        self._radius = radius
+        self._state = "normal"
+        self._hover = False
+        super().__init__(parent, bg=outer_bg, bd=0, highlightthickness=0, cursor="hand2")
+        self._draw()
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+
+    def _draw(self):
+        if self._state == "disabled":
+            bg, fg, border = DISABLED, SUBTLE, BORDER
+            super().configure(cursor="")
+        elif self._hover:
+            bg, fg, border = self._hover_bg, self._active_fg, (ACCENT_HOT if self._bg == ACCENT else "#3a4761")
+            super().configure(cursor="hand2")
+        else:
+            bg, fg, border = self._bg, self._fg, self._border
+            super().configure(cursor="hand2")
+        if self.engine and self.engine.pil:
+            self._img = self.engine.pill_button_photo(
+                self._btn_w, self._btn_h, self._text, bg, fg, border_color=border,
+                radius=self._radius, weight=self._weight, size=self._size, outer_bg=self._outer_bg,
+            )
+            super().configure(image=self._img, text="")
+        else:
+            super().configure(image="", text=self._text, bg=bg, fg=fg, padx=12, pady=6,
+                              font=("Segoe UI Semibold", max(9, self._size - 3)))
+
+    def _on_enter(self, _):
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _):
+        self._hover = False
+        self._draw()
+
+    def _on_click(self, e):
+        if self._state != "disabled" and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
+            if self._command:
+                self._command()
+
+    def config(self, cnf=None, **kw):
+        self.configure(cnf, **kw)
+
+    def configure(self, cnf=None, **kw):
+        kw = dict(cnf or {}, **kw)
+        redraw = False
+        if "state" in kw:
+            self._state = kw.pop("state")
+            redraw = True
+        if "text" in kw:
+            self._text = kw.pop("text")
+            redraw = True
+        if "bg" in kw:
+            new_bg = kw.pop("bg")
+            self._bg = new_bg
+            self._hover_bg = "#f2b754" if new_bg == ACCENT else ("#242d3f" if new_bg != DISABLED else DISABLED)
+            redraw = True
+        if "fg" in kw:
+            self._fg = kw.pop("fg")
+            redraw = True
+        if kw:
+            super().configure(**kw)
+        if redraw:
+            self._draw()
+
+
+class ModernToggle(tk.Frame):
+    """Sleek pill toggle switch synchronized cleanly with a BooleanVar."""
+
+    def __init__(self, parent, engine, text, variable, command=None, bg=CARD_BG, info_cb=None, wrap=300):
+        super().__init__(parent, bg=bg)
+        self.engine = engine
+        self.variable = variable
+        self.command = command
+        self._bg = bg
+        self.columnconfigure(0, weight=1)
+
+        left = tk.Frame(self, bg=bg)
+        left.grid(row=0, column=0, sticky="w")
+        self.label = CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=12, wrap=wrap)
+        self.label.pack(side="left", anchor="w")
+        self.label.configure(cursor="hand2")
+        self.label.bind("<Button-1>", lambda _: self.toggle())
+        if info_cb is not None:
+            info_cb(left).pack(side="left", padx=(6, 0))
+
+        self.pill = tk.Label(self, bg=bg, bd=0, highlightthickness=0, cursor="hand2")
+        self.pill.grid(row=0, column=1, sticky="e", padx=(10, 0))
+        self.pill.bind("<Button-1>", lambda _: self.toggle())
+
+        self._trace_id = self.variable.trace_add("write", lambda *_: self._refresh())
+        self.bind("<Destroy>", self._cleanup, add="+")
+        self._refresh()
+
+    def _cleanup(self, event):
+        if event.widget is self and self._trace_id:
+            try:
+                self.variable.trace_remove("write", self._trace_id)
+            except tk.TclError:
+                pass
+            self._trace_id = None
+
+    def toggle(self):
+        self.variable.set(not bool(self.variable.get()))
+        if self.command:
+            self.command()
+
+    def _refresh(self):
+        if not self.winfo_exists():
+            return
+        val = bool(self.variable.get())
+        if self.engine and self.engine.pil:
+            self._pill_img = self.engine.toggle_photo(val, bg=self._bg)
+            self.pill.configure(image=self._pill_img, text="")
+        else:
+            self.pill.configure(image="", text="ON" if val else "OFF",
+                                bg=ACCENT if val else BORDER, fg=BG if val else MUTED, padx=8, pady=2)
+
+
+class ModernSlider(tk.Frame):
+    """Smooth dark slider with amber progress track and live numeric badge."""
+
+    def __init__(self, parent, engine, text, variable, lo, hi, step=5, suffix="%",
+                 command=None, bg=CARD_BG, info_cb=None, track_w=176):
+        super().__init__(parent, bg=bg)
+        self.engine = engine
+        self.variable = variable
+        self.lo, self.hi, self.step, self.suffix = lo, hi, step, suffix
+        self.command = command
+        self._bg = bg
+        self._tw = track_w
+        self._pending = None
+        self.columnconfigure(0, weight=1)
+
+        top = tk.Frame(self, bg=bg)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 3))
+        top.columnconfigure(0, weight=1)
+        left = tk.Frame(top, bg=bg)
+        left.grid(row=0, column=0, sticky="w")
+        CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=12).pack(side="left")
+        if info_cb is not None:
+            info_cb(left).pack(side="left", padx=(6, 0))
+        self.readout = CrispLabel(top, engine, text=f"{variable.get()}{suffix}", bg=bg, fg=ACCENT,
+                                  weight="semibold", size=12, align="right")
+        self.readout.grid(row=0, column=1, sticky="e")
+
+        self.canvas = tk.Canvas(self, width=track_w, height=20, bg=bg, highlightthickness=0, cursor="hand2")
+        self.canvas.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.canvas.bind("<Button-1>", self._drag)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self._trace_id = self.variable.trace_add("write", lambda *_: self._redraw())
+        self.bind("<Destroy>", self._cleanup, add="+")
+        self._redraw()
+
+    def _cleanup(self, event):
+        if event.widget is self:
+            if self._pending:
+                try:
+                    self.after_cancel(self._pending)
+                except tk.TclError:
+                    pass
+                self._pending = None
+            if self._trace_id:
+                try:
+                    self.variable.trace_remove("write", self._trace_id)
+                except tk.TclError:
+                    pass
+                self._trace_id = None
+
+    def _drag(self, event):
+        w = max(self._tw, self.canvas.winfo_width())
+        pad = 9
+        ratio = max(0.0, min(1.0, (event.x - pad) / max(1, w - pad * 2)))
+        raw = self.lo + ratio * (self.hi - self.lo)
+        snapped = int(round((raw - self.lo) / self.step) * self.step + self.lo)
+        snapped = max(self.lo, min(self.hi, snapped))
+        if snapped != self.variable.get():
+            self.variable.set(snapped)
+        if self.command:
+            if self._pending:
+                self.after_cancel(self._pending)
+            self._pending = self.after(220, self.command)
+
+    def _redraw(self):
+        if not self.winfo_exists():
+            return
+        val = max(self.lo, min(self.hi, int(self.variable.get())))
+        self.readout.set_text(f"{val}{self.suffix}")
+        c = self.canvas
+        c.delete("all")
+        w = max(self._tw, c.winfo_reqwidth())
+        pad, cy = 9, 10
+        span = max(1, w - pad * 2)
+        ratio = (val - self.lo) / max(1, self.hi - self.lo)
+        kx = pad + ratio * span
+        rounded(c, pad, cy - 3, w - pad, cy + 3, 3, fill="#242c3d", outline="")
+        if kx > pad + 2:
+            rounded(c, pad, cy - 3, kx, cy + 3, 3, fill=ACCENT, outline="")
+        c.create_oval(kx - 7, cy - 7, kx + 7, cy + 7, fill="#f8fafc", outline=ACCENT, width=2)
+
+
 class Launcher(tk.Tk):
-    WIDTH, HEIGHT = 1180, 770   # room for Video memory (14 Nov), the light beams (24 Nov), anisotropic filtering (25 Nov) and the extra shadows (29 Nov 2026)
+    WIDTH, HEIGHT = 1200, 824
 
     def __init__(self, seconds=0):
-        # Its own taskbar entry and icon, not those of pythonw.exe (a Windows thing: on Linux the
-        # window has no taskbar group of its own).
+        # Its own taskbar entry and icon, not those of pythonw.exe (a Windows thing).
         if sys.platform == "win32":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TLOU.Remastered.Launcher")
         super().__init__()
@@ -3280,19 +4811,38 @@ class Launcher(tk.Tk):
         self.controls_window = None
         self.language = read_ui_language()
         self.folders = read_folders()
-        self.title("The Last of Us Remastered")
+        if not self.folders.get("game") and not (GAME / "eboot.bin").is_file():
+            discovered = discover_game_folder(self.folders, require_eboot=True)
+            if discovered is not None:
+                self.folders["game"] = str(discovered)
+        self.hw_profile = detect_hardware_profile()
+        self.auto_hw_configured = read_auto_hardware_done()
+        self.active_tab = "overview"
+        self.saving_blocked = False
+        self._status_flash = None
+        self._status_flash_after = None
+        self._hero_w = 946
+        self._hero_resize_job = None
+        self.fonts = FontEngine()
+        # Keep author signature strictly in the window frame title bar as requested.
+        self.title(f"The Last of Us Remastered · {FORK_SIGNATURE}")
         self.configure(bg=BG)
-        self.resizable(False, False)
+        self.minsize(1060, 720)
+        self.resizable(True, True)
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}")
-        self.art = load_art(self.WIDTH, self.HEIGHT, game_folder(self.folders))
+        art_dir = game_folder(self.folders) if any((game_folder(self.folders) / p).is_file() for p in ART) else (
+            discover_game_folder(self.folders, require_eboot=False) or game_folder(self.folders)
+        )
+        self.art = load_art(self.WIDTH, self.HEIGHT, art_dir)
         self.game_icon = None
         self.set_icon()
         self.style()
         self.ready_message = None
-        # Updates: a newer release (looked for at every start) shows the update button beside PLAY.
         self.update_release = None
         self.update_busy = False
-        self.update_note = None   # (text key, values) of the status line: an update found or on its way
+        self.update_note = None
+        if not self.auto_hw_configured:
+            self._auto_configure_initial()
         self.build()
         self.refresh()
         self.after(3000, lambda: threading.Thread(target=updater.cleanup, args=(ROOT,), daemon=True).start())
@@ -3304,8 +4854,6 @@ class Launcher(tk.Tk):
             if sys.platform == "win32":
                 self.iconbitmap(default=str(ICON))
                 return
-            # Tk on X11/Wayland has no iconbitmap (a Windows-only option): Pillow reads the
-            # .ico and Tk takes a PNG from memory.
             try:
                 import io
                 from PIL import Image
@@ -3327,181 +4875,416 @@ class Launcher(tk.Tk):
             threading.Thread(target=game_shortcut, args=(game,), daemon=True).start()
 
     def t(self, key):
-        return TEXTS[self.language][key]
+        fork_lang = FORK_I18N.get(self.language, FORK_I18N["en"])
+        if key in fork_lang:
+            return fork_lang[key]
+        if key in FORK_I18N["en"]:
+            return FORK_I18N["en"][key]
+        lang_map = TEXTS.get(self.language, TEXTS["en"])
+        if key in lang_map:
+            return lang_map[key]
+        return TEXTS["en"].get(key, key)
 
     def labels(self, options):
-        """{text on screen: value} of a table keyed by text keys (other keys are shown as they are)."""
-        return {self.t(k) if k in KEYS else k: v for k, v in options.items()}
+        """{text on screen: value} of a table keyed by text keys (other keys stay literal)."""
+        known = (
+            set(TEXTS.get(self.language, {}))
+            | set(TEXTS["en"])
+            | set(FORK_I18N.get(self.language, {}))
+            | set(FORK_I18N["en"])
+        )
+        return {self.t(k) if k in known else k: v for k, v in options.items()}
 
-    def build(self):
-        """The whole window: called again when the launcher's language changes."""
-        for child in self.winfo_children():
-            if child not in (self.debug_window, self.folders_window, self.controls_window, self.post_window,
-                             self.light_window):
-                child.destroy()
-        ini, switches = read_ini(), read_switches()
-        canvas = self.canvas = tk.Canvas(self, width=self.WIDTH, height=self.HEIGHT, bg=BG, highlightthickness=0)
-        canvas.place(x=0, y=0)
-        if self.art:
-            canvas.create_image(self.WIDTH, 0, image=self.art, anchor="ne")
-        x = 44
-        canvas.create_text(x, 30, text="THE LAST OF US", anchor="nw", fill=TEXT, font=("Segoe UI Light", 32))
-        canvas.create_text(x + 2, 84, text=f"REMASTERED   ·   {self.t('subtitle')}", anchor="nw", fill=ACCENT,
-                           font=("Segoe UI Semibold", 10))
+    def _init_vars(self):
+        """Reads tlou.ini + launcher.json once per build so every tab shares synchronized Tk vars."""
+        ini = read_ini()
+        switches = read_switches()
+        self.saving_blocked = True
 
-        panel = tk.Frame(self, bg=BG)
-        panel.place(x=x, y=124, width=460)
-        panel.columnconfigure(1, weight=1)
-        row = self.section(panel, 0, self.t("language"))
         self.ui_labels = {name: code for code, name in UI_LANGUAGES.items()}
-        self.ui_language = self.choice(panel, row, self.t("ui_language"), list(self.ui_labels),
-                                       UI_LANGUAGES[self.language], self.change_language)
+        self.ui_language = tk.StringVar(value=UI_LANGUAGES[self.language])
         self.system_labels = {name: code for code, name in SYSTEM_LANGUAGES.items()}
-        system = ini.get("system_language", "1")
-        self.system_language = self.choice(panel, row + 1, self.t("system_language"), list(self.system_labels),
-                                           SYSTEM_LANGUAGES.get(system, SYSTEM_LANGUAGES["1"]))
-        self.info(panel, row + 1, "system_language")
-        row = self.section(panel, row + 2, self.t("video"))
+        sys_code = ini.get("system_language", "1")
+        self.system_language = tk.StringVar(value=SYSTEM_LANGUAGES.get(sys_code, SYSTEM_LANGUAGES["1"]))
+
         self.display_labels = self.labels(DISPLAY)
-        self.display = self.choice(panel, row, self.t("display"), list(self.display_labels),
-                                   key_for(self.display_labels, ini.get("display_mode"), self.t("borderless")))
+        self.display = tk.StringVar(value=key_for(self.display_labels, ini.get("display_mode"), self.t("borderless")))
         res = ini.get("output_res", "1920x1080")
-        self.resolution_labels = {resolution_label(size): size
-                                  for size in RESOLUTIONS + ([res] if res not in RESOLUTIONS else [])}
-        self.resolution = self.choice(panel, row + 1, self.t("resolution"), list(self.resolution_labels),
-                                      resolution_label(res))
+        self.resolution_labels = {
+            resolution_label(size): size for size in RESOLUTIONS + ([res] if res not in RESOLUTIONS else [])
+        }
+        self.resolution = tk.StringVar(value=resolution_label(res))
         fps = ini.get("fps_limit", "60")
-        self.fps = self.choice(panel, row + 2, self.t("fps"), FPS if fps in FPS else FPS + [fps], fps)
-        # XeSS only with Intel's libxess.dll beside the runtime (in the release package; in a
-        # build from source: tools/fetch_aa_files.sh xess), or when it is already the saved choice.
-        upscalers = dict(UPSCALERS)
-        if not (ROOT / "gow3_pc/out/libxess.dll").is_file() and ini.get("upscaler") != "xess":
-            upscalers.pop("XeSS")
+        self.fps_choices = FPS if fps in FPS else FPS + [fps]
+        self.fps = tk.StringVar(value=fps)
+
+        upscalers = available_upscalers(ini)
         self.upscaler_labels = self.labels(upscalers)
-        self.upscaler = self.choice(panel, row + 3, self.t("upscaler"), list(self.upscaler_labels),
-                                    key_for(self.upscaler_labels, ini.get("upscaler"), self.t("off")))
+        self.upscaler = tk.StringVar(value=key_for(self.upscaler_labels, ini.get("upscaler"), self.t("off")))
         self.preset_labels = self.labels(PRESETS)
-        self.preset = self.choice(panel, row + 4, self.t("quality"), list(self.preset_labels),
-                                  key_for(self.preset_labels, ini.get("preset"), self.t("q_native")))
+        self.preset = tk.StringVar(value=key_for(self.preset_labels, ini.get("preset"), self.t("q_native")))
+
+        self.frame_gen = tk.BooleanVar(value=ini.get("frame_gen", "0") == "1")
+        self.fg_mode_labels = self.labels(FRAME_GEN_MODES)
+        self.frame_gen_mode = tk.StringVar(
+            value=key_for(self.fg_mode_labels, ini.get("frame_gen_mode"), self.t("fg_auto"))
+        )
+
         self.vsync_labels = {self.t(key): key for key in VSYNC_MODES}
-        on = ini.get("vsync", "0") == "1"
-        mode = ini.get("vsync_on_mode", "fifo") if on else ini.get("vsync_off_mode", "mailbox")
-        current = next((key for key, (state, _, value) in VSYNC_MODES.items() if state == on and value == mode),
-                       "vs_fifo" if on else "vs_mailbox")
-        self.vsync = self.choice(panel, row + 5, self.t("vsync"), list(self.vsync_labels), self.t(current))
-        self.show_fps = self.check(panel, row + 6, self.t("show_fps"), ini.get("show_fps", "1") == "1")
-        self.ambient_half = self.check(panel, row + 7, self.t("ambient_half"), switches["ambient_half"])
-        self.quarter_depth = self.check(panel, row + 8, self.t("quarter_depth"), switches["quarter_depth"])
-        self.vram_labels = {self.t(key): value for key, value in LOW_VRAM.items()}
-        self.low_vram = self.choice(panel, row + 9, self.t("vram"), list(self.vram_labels),
-                                    key_for(self.vram_labels, switches["low_vram"], self.t("vram_auto")),
-                                    self.change_vram)
-        self.info(panel, row + 9, "vram")
+        vs_on = ini.get("vsync", "0") == "1"
+        vs_mode = ini.get("vsync_on_mode", "fifo") if vs_on else ini.get("vsync_off_mode", "mailbox")
+        vs_cur = next((k for k, (st, _, val) in VSYNC_MODES.items() if st == vs_on and val == vs_mode),
+                      "vs_fifo" if vs_on else "vs_mailbox")
+        self.vsync = tk.StringVar(value=self.t(vs_cur))
+        self.show_fps = tk.BooleanVar(value=ini.get("show_fps", "1") == "1")
+
+        self.fq_labels = {self.t("fq_" + c): c for c in FRAMES_QUEUED_CHOICES}
+        self.frames_queued = tk.StringVar(value=key_for(self.fq_labels, ini.get("frames_queued", "1"), self.t("fq_1")))
+        lr_map = {"0": "lr_0", "-1": "lr_auto", "auto": "lr_auto", "1": "lr_1"}
+        lr_val = "-1" if ini.get("live_resolution", "0") == "auto" else ini.get("live_resolution", "0")
+        self.lr_labels = {self.t("lr_0"): "0", self.t("lr_auto"): "-1", self.t("lr_1"): "1"}
+        self.live_resolution = tk.StringVar(value=self.t(lr_map.get(lr_val, "lr_0")))
+
+        self.object_motion = tk.BooleanVar(value=ini.get("object_motion", "1") != "0")
+        self.jitter = tk.BooleanVar(value=ini.get("jitter", "1") != "0")
+        self.reactive = tk.BooleanVar(value=ini.get("reactive", "0") == "1")
+        self.sharpen = tk.BooleanVar(value=ini.get("sharpen", "1") != "0")
+        try:
+            sharp_f = float(ini.get("sharpness", "0.3") or 0.3)
+        except ValueError:
+            sharp_f = 0.3
+        self.sharpness_pct = tk.IntVar(value=max(0, min(200, int(round(sharp_f * 100)))))
+
+        self.fsr1 = tk.BooleanVar(value=ini.get("fsr1", "1") != "0")
+        self.rcas = tk.BooleanVar(value=ini.get("rcas", "1") != "0")
+        try:
+            rcas_v = int(ini.get("rcas_strength", "35") or 35)
+        except ValueError:
+            rcas_v = 35
+        self.rcas_strength = tk.IntVar(value=max(0, min(100, rcas_v)))
         self.aniso_labels = {self.t("aniso_off"): "0", **{level + "x": level for level in ANISO_LEVELS}}
-        self.aniso = self.choice(panel, row + 10, self.t("aniso"), list(self.aniso_labels),
-                                 key_for(self.aniso_labels, ini.get("anisotropic_filter"), self.t("aniso_off")))
-        self.info(panel, row + 10, "aniso")
-        self.info(panel, row + 3, "upscaler")
-        self.info(panel, row + 4, "quality")
-        self.info(panel, row + 5, "vsync")
-        self.info(panel, row + 7, "ambient_half")
-        self.info(panel, row + 8, "quarter_depth")
-        row = self.section(panel, row + 11, self.t("game"))
-        self.post_off = post_effects_off(ini, switches)
-        if "post_effects_off" not in ini:    # once, from the old motion blur switch
-            write_ini({"post_effects_off": ",".join(n for n in POST_EFFECTS if n in self.post_off) or "none"})
-        tk.Button(panel, text=self.t("post_effects"), command=self.open_post_effects, bg=PANEL, fg=TEXT, bd=0,
-                  cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 10),
-                  anchor="w", padx=8).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
-        self.job_sleep = self.check(panel, row + 1, self.t("job_sleep"), switches["job_sleep"])
-        self.profile = self.check(panel, row + 2, self.t("profile"), switches["profile"])
-        self.background_shaders = self.check(panel, row + 3, self.t("background_shaders"), switches["background_shaders"])
+        self.aniso = tk.StringVar(value=key_for(self.aniso_labels, ini.get("anisotropic_filter"), self.t("aniso_off")))
+
+        self.ambient_half = tk.BooleanVar(value=switches["ambient_half"])
+        self.quarter_depth = tk.BooleanVar(value=switches["quarter_depth"])
+        self.vram_labels = {self.t(k): v for k, v in LOW_VRAM.items()}
+        self.low_vram = tk.StringVar(value=key_for(self.vram_labels, switches["low_vram"], self.t("vram_auto")))
         self.pro_shadows = tk.BooleanVar(value=switches["pro_shadows"])
         self.volumetric_rays = tk.BooleanVar(value=switches.get("volumetric_rays", False))
         self.extra_shadows = tk.BooleanVar(value=ini.get("fire_shadows", "0") == "1")
-        tk.Button(panel, text=self.t("light_options"), command=self.open_light_options, bg=PANEL, fg=TEXT, bd=0,
-                  cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 10),
-                  anchor="w", padx=8).grid(row=row + 4, column=0, columnspan=2, sticky="w", pady=2)
-        self.info(panel, row, "post_effects")
-        self.info(panel, row + 1, "job_sleep")
-        self.info(panel, row + 2, "profile")
-        self.info(panel, row + 3, "background_shaders")
-        self.info(panel, row + 4, "light_options")
 
-        self.play_button = tk.Button(self, text=self.t("play"), command=self.play, bg=ACCENT, fg=BG,
-                                     activebackground=ACCENT_HOT, activeforeground=BG, bd=0, relief="flat",
-                                     font=("Segoe UI Semibold", 15), cursor="hand2", disabledforeground="#77756f")
-        self.play_button.place(x=self.WIDTH - 300, y=self.HEIGHT - 88, width=256, height=52)
-        # Placed beside PLAY only once a newer release is found (sync_update_button).
-        self.update_button = tk.Button(self, command=self.install_update, bg=PANEL, fg=ACCENT, activebackground="#222",
-                                       activeforeground=ACCENT_HOT, bd=0, relief="flat", font=("Segoe UI Semibold", 10),
-                                       cursor="hand2", disabledforeground="#77756f", wraplength=170)
-        self.sync_update_button()
-        # Above the button, wrapped to its width: the line below it holds the links.
-        self.status = canvas.create_text(self.WIDTH - 300, self.HEIGHT - 96, anchor="sw", width=256, fill=MUTED,
-                                         font=("Segoe UI", 9))
-        x = self.WIDTH - 44
-        for text, command in ((self.t("debug"), self.open_debug), (self.t("log"), self.open_log),
-                              (self.t("folders"), self.open_folders), (self.t("controls"), self.open_controls)):
-            x = canvas.bbox(self.link(canvas, x, text, command))[0] - 18
+        def int_clamped(key_name, default_v, lo, hi):
+            try:
+                return max(lo, min(hi, int(ini.get(key_name, str(default_v)) or default_v)))
+            except ValueError:
+                return default_v
+
+        self.fade_distance = tk.IntVar(value=int_clamped("fade_distance", 100, 100, 400))
+        self.sun_shadow_distance = tk.IntVar(value=int_clamped("sun_shadow_distance", 100, 100, 300))
+        self.light_shadow_distance = tk.IntVar(value=int_clamped("light_shadow_distance", 100, 100, 300))
+
+        self.post_off = post_effects_off(ini, switches)
+        self.post_vars = {name: tk.BooleanVar(value=name not in self.post_off) for name in POST_EFFECTS}
+
+        self.job_sleep = tk.BooleanVar(value=switches["job_sleep"])
+        self.profile = tk.BooleanVar(value=switches["profile"])
+        self.background_shaders = tk.BooleanVar(value=switches["background_shaders"])
+        self.deferred_readback = tk.BooleanVar(value=ini.get("deferred_readback", "1") != "0")
+        self.stale_readback = tk.BooleanVar(value=ini.get("stale_readback", "1") != "0")
+
+        self.tri_labels = {self.t("tri_auto"): "auto", self.t("tri_on"): "on", self.t("tri_off"): "off"}
+        self.hw_override_vars = {}
+        for env_name, on_v, off_v in HARDWARE_OVERRIDES:
+            cur = self.overrides.get(env_name)
+            state_key = "tri_on" if cur == on_v else ("tri_off" if cur == off_v else "tri_auto")
+            self.hw_override_vars[env_name] = tk.StringVar(value=self.t(state_key))
+
+        self.overlay_vars = {
+            k: tk.BooleanVar(value=ini.get(k, "1" if k == "overlay_fps" else "0") == "1")
+            for k in OVERLAY_KEYS
+        }
+        self.overlay_scale = tk.IntVar(value=int_clamped("overlay_scale", 100, 75, 200))
+        self.overlay_opacity = tk.IntVar(value=int_clamped("overlay_opacity", 70, 0, 100))
+        self.ov_corner_labels = {self.t("ov_c" + c): c for c in OVERLAY_CORNERS}
+        self.overlay_corner = tk.StringVar(value=key_for(self.ov_corner_labels, ini.get("overlay_corner", "0"), self.t("ov_c0")))
+        self.ov_layout_labels = {self.t("ov_l" + c): c for c in OVERLAY_LAYOUTS}
+        self.overlay_layout = tk.StringVar(value=key_for(self.ov_layout_labels, ini.get("overlay_layout", "0"), self.t("ov_l0")))
+
+        self.aim_assist = tk.BooleanVar(value=ini.get("aim_assist", "1") != "0")
+        self.flashlight_fix = tk.BooleanVar(value=ini.get("flashlight_fix", "1") != "0")
+        self.vibration = tk.BooleanVar(value=ini.get("vibration", "1") != "0")
+        self.prompt_labels = {self.t("pr_" + p): p for p in ("auto", "keyboard", "playstation", "xbox", "controller")}
+        pr_val = ini.get("prompts", "auto").strip().lower()
+        self.prompts = tk.StringVar(value=key_for(self.prompt_labels, pr_val, self.t("pr_auto")))
+        self.shortcut_labels = {self.t("sc_" + c): name for c, name in (("0", "lt_rs"), ("1", "view_menu"), ("2", "keyboard"))}
+        sc_raw = ini.get("menu_shortcut", "keyboard").strip().lower()
+        self.menu_shortcut = tk.StringVar(value=key_for(self.shortcut_labels, sc_raw, self.t("sc_2")))
+        self.saving_blocked = False
+
+    def build(self):
+        """Savage Wind-inspired modern desktop shell: sidebar rail, hero banner, 6 card tabs & sticky CTA."""
+        for child in self.winfo_children():
+            if child not in (self.debug_window, self.folders_window, self.controls_window,
+                             self.post_window, self.light_window):
+                child.destroy()
+
+        self._init_vars()
+        self._nav_buttons = {}
+        self._tab_frames = {}
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        # ---- Left Sidebar Navigation Rail ----
+        sidebar = tk.Frame(self, bg=SIDEBAR_BG, width=252)
+        sidebar.grid(row=0, column=0, rowspan=2, sticky="ns")
+        sidebar.grid_propagate(False)
+        tk.Frame(self, bg=BORDER, width=1).grid(row=0, column=0, rowspan=2, sticky="nse")
+
+        brand = tk.Frame(sidebar, bg=SIDEBAR_BG)
+        brand.pack(fill="x", padx=18, pady=(20, 14))
+        logo_lbl = tk.Label(brand, bg=SIDEBAR_BG, bd=0)
+        if self.fonts.pil:
+            self._logo_img = self.fonts.logo_badge_photo(game_folder(self.folders), size=44, bg=SIDEBAR_BG)
+            logo_lbl.configure(image=self._logo_img)
+        else:
+            logo_lbl.configure(text="TLOU", fg=ACCENT, font=("Segoe UI Semibold", 11))
+        logo_lbl.pack(side="left")
+
+        brand_txt = tk.Frame(brand, bg=SIDEBAR_BG)
+        brand_txt.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        CrispLabel(brand_txt, self.fonts, text="THE LAST OF US", bg=SIDEBAR_BG, fg=TEXT,
+                   weight="bold", size=14).pack(anchor="w")
+        CrispLabel(brand_txt, self.fonts, text="REMASTERED · PC PORT", bg=SIDEBAR_BG, fg=ACCENT,
+                   weight="semibold", size=10).pack(anchor="w")
+
+        tk.Frame(sidebar, bg=BORDER, height=1).pack(fill="x", padx=16, pady=(2, 12))
+
+        nav_items = (
+            ("overview", "home", self.t("nav_overview")),
+            ("graphics", "gfx", self.t("nav_graphics")),
+            ("lighting", "sun", self.t("nav_lighting")),
+            ("optimizations", "bolt", self.t("nav_optimizations")),
+            ("controls", "pad", self.t("nav_controls")),
+            ("files", "folders", self.t("nav_files")),
+        )
+        nav_box = tk.Frame(sidebar, bg=SIDEBAR_BG)
+        nav_box.pack(fill="x", padx=12)
+        for tab_id, icon_kind, label_text in nav_items:
+            item_lbl = tk.Label(nav_box, bg=SIDEBAR_BG, bd=0, highlightthickness=0, cursor="hand2")
+            item_lbl.pack(fill="x", pady=3)
+            self._nav_buttons[tab_id] = (item_lbl, icon_kind, label_text, {"hover": False})
+            item_lbl.bind("<Enter>", lambda _e, tid=tab_id: self._set_nav_hover(tid, True))
+            item_lbl.bind("<Leave>", lambda _e, tid=tab_id: self._set_nav_hover(tid, False))
+            item_lbl.bind("<ButtonRelease-1>", lambda _e, tid=tab_id: self._switch_tab(tid))
+
+        # Bottom sidebar utility card (Languages + Log + Version)
+        side_bottom = tk.Frame(sidebar, bg=SIDEBAR_BG)
+        side_bottom.pack(side="bottom", fill="x", padx=16, pady=16)
+        tk.Frame(side_bottom, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
+
+        CrispLabel(side_bottom, self.fonts, text=self.t("ui_language"), bg=SIDEBAR_BG, fg=MUTED,
+                   weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
+        ui_box = ttk.Combobox(side_bottom, textvariable=self.ui_language, values=list(self.ui_labels),
+                              state="readonly", width=24)
+        ui_box.pack(fill="x", pady=(0, 8))
+        ui_box.bind("<<ComboboxSelected>>", lambda _: (ui_box.selection_clear(), self.change_language()))
+
+        CrispLabel(side_bottom, self.fonts, text=self.t("system_language"), bg=SIDEBAR_BG, fg=MUTED,
+                   weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
+        sys_box = ttk.Combobox(side_bottom, textvariable=self.system_language, values=list(self.system_labels),
+                               state="readonly", width=24)
+        sys_box.pack(fill="x", pady=(0, 10))
+        sys_box.bind("<<ComboboxSelected>>", lambda _: (sys_box.selection_clear(), self.save()))
+
+        ver = updater.installed_version(ROOT) or "dev-source"
+        CrispLabel(side_bottom, self.fonts, text=ver, bg=SIDEBAR_BG, fg=SUBTLE,
+                   weight="regular", size=11).pack(anchor="w")
+
+        # ---- Main Panel: Persistent Game Artwork Backdrop + Scrollable Content ----
+        main_wrap = tk.Frame(self, bg=BG)
+        main_wrap.grid(row=0, column=1, sticky="nsew")
+        main_wrap.rowconfigure(1, weight=1)
+        main_wrap.columnconfigure(0, weight=1)
+
+        self.hero_label = tk.Label(main_wrap, bg=BG, bd=0, highlightthickness=0)
+        self.hero_label.grid(row=0, column=0, columnspan=2, sticky="ew")
+        if not self.fonts.pil:
+            self.hero_label.configure(
+                text="THE LAST OF US · REMASTERED", bg=CARD_BG, fg=ACCENT,
+                font=("Segoe UI Bold", 15), pady=24
+            )
+
+        self.content_canvas = tk.Canvas(main_wrap, bg=BG, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(main_wrap, orient="vertical", command=self.content_canvas.yview,
+                             style="Dark.Vertical.TScrollbar")
+        self.content_canvas.configure(yscrollcommand=vbar.set)
+        vbar.grid(row=1, column=1, sticky="ns")
+        self.content_canvas.grid(row=1, column=0, sticky="nsew")
+
+        self.page_host = tk.Frame(self.content_canvas, bg=BG)
+        self._page_win = self.content_canvas.create_window((0, 0), window=self.page_host, anchor="nw")
+        self.page_host.columnconfigure(0, weight=1)
+
+        def _sync_scroll(_event=None):
+            if self.content_canvas.winfo_exists():
+                self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
+
+        def _on_canvas_cfg(event):
+            if self.content_canvas.winfo_exists():
+                self.content_canvas.itemconfigure(self._page_win, width=max(760, event.width))
+
+        def _on_wrap_cfg(event):
+            new_w = max(760, event.width)
+            if abs(new_w - self._hero_w) > 10:
+                self._hero_w = new_w
+                if self._hero_resize_job is not None:
+                    try:
+                        self.after_cancel(self._hero_resize_job)
+                    except tk.TclError:
+                        pass
+                self._hero_resize_job = self.after(80, self._update_hero_art)
+
+        self.page_host.bind("<Configure>", _sync_scroll)
+        self.content_canvas.bind("<Configure>", _on_canvas_cfg)
+        main_wrap.bind("<Configure>", _on_wrap_cfg)
+
+        def _on_wheel(event):
+            if not self.content_canvas.winfo_exists():
+                return
+            w = self.winfo_containing(event.x_root, event.y_root)
+            if w is not None and w.winfo_toplevel() is not self:
+                return
+            if getattr(event, "num", None) == 4:
+                delta = -2
+            elif getattr(event, "num", None) == 5:
+                delta = 2
+            else:
+                delta = -1 if event.delta > 0 else 1
+            self.content_canvas.yview_scroll(delta, "units")
+
+        self.bind("<MouseWheel>", _on_wheel)
+        self.bind("<Button-4>", _on_wheel)
+        self.bind("<Button-5>", _on_wheel)
+
+        # Build the 6 modern tab frames once cleanly
+        self._tab_frames["overview"] = self._build_overview_tab()
+        self._tab_frames["graphics"] = self._build_graphics_tab()
+        self._tab_frames["lighting"] = self._build_lighting_tab()
+        self._tab_frames["optimizations"] = self._build_optimizations_tab()
+        self._tab_frames["controls"] = self._build_controls_tab()
+        self._tab_frames["files"] = self._build_files_tab()
+
+        # ---- Sticky Footer Bar ----
+        footer = tk.Frame(self, bg=SIDEBAR_BG, height=74)
+        footer.grid(row=1, column=1, sticky="ew")
+        footer.grid_propagate(False)
+        tk.Frame(self, bg=BORDER, height=1).grid(row=1, column=1, sticky="new")
+
+        footer_left = tk.Frame(footer, bg=SIDEBAR_BG)
+        footer_left.pack(side="left", fill="y", padx=24, pady=12)
+        status_row = tk.Frame(footer_left, bg=SIDEBAR_BG)
+        status_row.pack(anchor="w")
+        self.status_dot = tk.Canvas(status_row, width=10, height=10, bg=SIDEBAR_BG, highlightthickness=0)
+        self.status_dot.create_oval(1, 1, 9, 9, fill=OK, outline="", tags="dot")
+        self.status_dot.pack(side="left", padx=(0, 8), pady=3)
+        self.status_label = CrispLabel(status_row, self.fonts, text=self.t("ready"), bg=SIDEBAR_BG, fg=TEXT,
+                                       weight="semibold", size=13, wrap=460)
+        self.status_label.pack(side="left")
+        self.footer_summary = CrispLabel(footer_left, self.fonts, text="", bg=SIDEBAR_BG, fg=MUTED,
+                                         weight="regular", size=11, wrap=520)
+        self.footer_summary.pack(anchor="w", pady=(2, 0))
+
+        footer_right = tk.Frame(footer, bg=SIDEBAR_BG)
+        footer_right.pack(side="right", fill="y", padx=22, pady=15)
+
+        self.update_button = ModernButton(
+            footer_right, self.fonts, "", self.install_update,
+            width=176, height=42, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=SIDEBAR_BG, size=12, radius=10
+        )
+        ModernButton(
+            footer_right, self.fonts, self.t("log"), self.open_log,
+            width=102, height=42, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=SIDEBAR_BG, size=12, radius=10
+        ).pack(side="left", padx=(0, 10))
+        self.play_button = ModernButton(
+            footer_right, self.fonts, self.t("play"), self.play,
+            width=196, height=42, bg=ACCENT, fg="#0b0d12", active_fg="#0b0d12",
+            border=ACCENT_HOT, outer_bg=SIDEBAR_BG, weight="bold", size=14, radius=10
+        )
+        self.play_button.pack(side="left")
+
         self.ready_message = self.check_install()
+        self.sync_update_button()
+        self._update_live_summaries()
+        self._switch_tab(self.active_tab if self.active_tab in self._tab_frames else "overview")
+        self.show_state(self.process is not None and self.process.poll() is None)
 
-    def style(self):
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=TEXT, arrowcolor=ACCENT,
-                        bordercolor="#2c2c2c", lightcolor=PANEL, darkcolor=PANEL, selectbackground=PANEL,
-                        selectforeground=TEXT, padding=3)
-        style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)],
-                  selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", TEXT)],
-                  bordercolor=[("focus", ACCENT), ("hover", "#555")])
-        style.configure("TNotebook", background=BG, borderwidth=0)
-        style.configure("TNotebook.Tab", background=PANEL, foreground=MUTED, padding=(12, 5), borderwidth=0)
-        style.map("TNotebook.Tab", background=[("selected", "#222")], foreground=[("selected", TEXT)])
-        style.configure("Vertical.TScrollbar", background="#2c2c2c", troughcolor=PANEL, arrowcolor=MUTED, bordercolor=PANEL)
-        self.option_add("*TCombobox*Listbox.background", PANEL)
-        self.option_add("*TCombobox*Listbox.foreground", TEXT)
-        self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
-        self.option_add("*TCombobox*Listbox.selectForeground", BG)
+    def _set_nav_hover(self, tab_id, hovering):
+        entry = self._nav_buttons.get(tab_id)
+        if entry:
+            entry[3]["hover"] = hovering
+            self._render_nav_button(tab_id)
 
-    def section(self, parent, row, title):
-        tk.Label(parent, text=title.upper(), bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 9)).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(10, 3))
-        return row + 1
+    def _render_nav_button(self, tab_id):
+        lbl, icon_kind, label_text, state = self._nav_buttons[tab_id]
+        active = tab_id == self.active_tab
+        hover = state["hover"]
+        if self.fonts.pil:
+            img = self.fonts.sidebar_item_photo(226, 42, icon_kind, label_text, active, hover, SIDEBAR_BG)
+            lbl._nav_img = img
+            lbl.configure(image=img, text="")
+        else:
+            lbl.configure(
+                image="", text=f"  {label_text}", anchor="w", padx=12, pady=9,
+                bg="#1a2232" if active else ("#141925" if hover else SIDEBAR_BG),
+                fg=ACCENT if active else (TEXT if hover else MUTED),
+                font=("Segoe UI Semibold" if active else "Segoe UI", 10),
+            )
 
-    def choice(self, parent, row, text, values, current, command=None):
-        tk.Label(parent, text=text, bg=BG, fg=TEXT, font=("Segoe UI", 10)).grid(row=row, column=0, sticky="w", pady=2)
-        variable = tk.StringVar(value=current)
-        box = ttk.Combobox(parent, textvariable=variable, values=values, state="readonly", width=24)
-        box.grid(row=row, column=1, sticky="e", pady=2)
-        box.bind("<<ComboboxSelected>>", lambda _: (box.selection_clear(), (command or self.save)()))
-        return variable
+    def _switch_tab(self, tab_id):
+        self.active_tab = tab_id
+        for tid, frame in self._tab_frames.items():
+            if tid == tab_id:
+                frame.grid(row=0, column=0, sticky="nsew", padx=26, pady=22)
+            else:
+                frame.grid_remove()
+            self._render_nav_button(tid)
+        self.content_canvas.update_idletasks()
+        self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
+        self.content_canvas.yview_moveto(0.0)
 
-    def check(self, parent, row, text, value):
-        variable = tk.BooleanVar(value=value)
-        tk.Checkbutton(parent, text=text, variable=variable, command=self.save, bg=BG, fg=TEXT, selectcolor=PANEL,
-                       activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
-                       highlightthickness=0, anchor="w").grid(row=row, column=0, columnspan=2, sticky="w")
-        return variable
+    def _make_card(self, parent, title, subtitle=None, col_span=1):
+        card = tk.Frame(parent, bg=CARD_BG, highlightbackground=BORDER, highlightthickness=1)
+        head = tk.Frame(card, bg=CARD_BG)
+        head.pack(fill="x", padx=18, pady=(14, 8))
+        bar = tk.Frame(head, bg=ACCENT, width=3, height=16)
+        bar.pack(side="left", padx=(0, 10), pady=2)
+        CrispLabel(head, self.fonts, text=title, bg=CARD_BG, fg=TEXT, weight="bold", size=14).pack(side="left")
+        if subtitle:
+            CrispLabel(card, self.fonts, text=subtitle, bg=CARD_BG, fg=MUTED, weight="regular", size=11, wrap=780).pack(
+                anchor="w", padx=18, pady=(0, 8)
+            )
+        body = tk.Frame(card, bg=CARD_BG)
+        body.pack(fill="x", padx=18, pady=(0, 14))
+        body.columnconfigure(0, weight=1)
+        return card, body
 
-    def info(self, parent, row, key):
-        """A small (i) beside a main-screen option; hovering it shows what the option does."""
+    def _info_widget(self, parent, key, bg=CARD_BG):
         texts = INFO_TEXT.get(self.language, INFO_TEXT["en"])
-        text = texts.get(key) or INFO_TEXT["en"].get(key)
+        fork_texts = FORK_I18N.get(self.language, FORK_I18N["en"])
+        text = fork_texts.get(key) or texts.get(key) or INFO_TEXT["en"].get(key) or FORK_I18N["en"].get(key)
+        icon = tk.Label(parent, text="ⓘ", bg=bg, fg=MUTED, font=("Segoe UI", 10), cursor="question_arrow")
         if not text:
-            return
-        icon = tk.Label(parent, text="ⓘ", bg=BG, fg=MUTED, font=("Segoe UI", 10), cursor="question_arrow")
-        icon.grid(row=row, column=2, sticky="e", padx=(6, 0))
+            return icon
         tip = {}
 
         def show(_):
             window = tk.Toplevel(self)
             window.wm_overrideredirect(True)
             window.attributes("-topmost", True)
-            tk.Label(window, text=text, bg=PANEL, fg=TEXT, font=("Segoe UI", 9), justify="left",
-                     wraplength=320, padx=10, pady=7, bd=1, relief="solid").pack()
+            tk.Label(window, text=text, bg=CARD_ALT, fg=TEXT, font=("Segoe UI", 9), justify="left",
+                     wraplength=340, padx=12, pady=8, highlightbackground=ACCENT, highlightthickness=1).pack()
             window.update_idletasks()
-            x = icon.winfo_rootx() + icon.winfo_width() + 8
+            x = min(self.winfo_screenwidth() - 360, icon.winfo_rootx() + icon.winfo_width() + 8)
             y = icon.winfo_rooty() - 4
             window.wm_geometry(f"+{x}+{y}")
             icon.configure(fg=ACCENT)
@@ -3514,13 +5297,512 @@ class Launcher(tk.Tk):
 
         icon.bind("<Enter>", show)
         icon.bind("<Leave>", hide)
+        return icon
 
-    def link(self, canvas, x, text, command):
-        item = canvas.create_text(x, self.HEIGHT - 26, text=text, anchor="e", fill=ACCENT, font=("Segoe UI", 9, "underline"))
-        canvas.tag_bind(item, "<Button-1>", lambda _: command())
-        canvas.tag_bind(item, "<Enter>", lambda _: canvas.configure(cursor="hand2"))
-        canvas.tag_bind(item, "<Leave>", lambda _: canvas.configure(cursor=""))
-        return item
+    def _row_combo(self, body, row, text, variable, values, info_key=None, command=None, width=33):
+        left = tk.Frame(body, bg=CARD_BG)
+        left.grid(row=row, column=0, sticky="w", pady=5)
+        CrispLabel(left, self.fonts, text=text, bg=CARD_BG, fg=TEXT, size=12, wrap=410).pack(side="left")
+        if info_key:
+            self._info_widget(left, info_key, CARD_BG).pack(side="left", padx=(6, 0))
+        box = ttk.Combobox(body, textvariable=variable, values=values, state="readonly", width=width)
+        box.grid(row=row, column=1, sticky="e", pady=5, padx=(12, 0))
+        box.bind("<<ComboboxSelected>>", lambda _: (box.selection_clear(), (command or self.save)()))
+        return box
+
+    def _row_toggle(self, body, row, text, variable, info_key=None, command=None, wrap=460):
+        info_cb = (lambda p, k=info_key: self._info_widget(p, k, CARD_BG)) if info_key else None
+        tog = ModernToggle(body, self.fonts, text, variable, command=command or self.save,
+                           bg=CARD_BG, info_cb=info_cb, wrap=wrap)
+        tog.grid(row=row, column=0, columnspan=2, sticky="ew", pady=4)
+        return tog
+
+    def _row_slider(self, body, row, text, variable, lo, hi, step=5, suffix="%", info_key=None, command=None):
+        info_cb = (lambda p, k=info_key: self._info_widget(p, k, CARD_BG)) if info_key else None
+        slider = ModernSlider(body, self.fonts, text, variable, lo, hi, step=step, suffix=suffix,
+                              command=command or self.save, bg=CARD_BG, info_cb=info_cb, track_w=220)
+        slider.grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
+        return slider
+
+    def _pipeline_summary(self):
+        up = self.upscaler.get() if hasattr(self, "upscaler") else "FSR 3"
+        up_val = self.upscaler_labels.get(up, "off") if hasattr(self, "upscaler_labels") else "off"
+        q = self.preset.get() if hasattr(self, "preset") else ""
+        fg_on = bool(self.frame_gen.get()) if hasattr(self, "frame_gen") else False
+        fg_mode = self.frame_gen_mode.get() if hasattr(self, "frame_gen_mode") else "Auto"
+        res_raw = self.resolution_labels.get(self.resolution.get(), "1920x1080") if hasattr(self, "resolution_labels") else "1920x1080"
+        fps_v = self.fps.get() if hasattr(self, "fps") else "60"
+        if up_val == "off":
+            up_str = self.t("off")
+        elif up_val == "taa":
+            up_str = "TAA Native"
+        else:
+            up_str = f"{up} ({q})"
+        fg_str = f"FG: {fg_mode}" if fg_on else "FG: Off"
+        return f"{res_raw} · {fps_v} FPS · {up_str} · {fg_str}"
+
+    def _auto_configure_initial(self):
+        ini_now = read_ini()
+        hw = self.hw_profile
+        rec_ini, rec_sw = recommend_hardware_config(hw, available_upscalers(ini_now), ini_now)
+        write_ini(rec_ini)
+        merged_sw = {**read_switches(), **rec_sw, "ui_language": self.language, "folders": self.folders,
+                     "overrides": self.overrides, "auto_hardware_configured": True, "auto_hardware_tier": hw["tier"]}
+        SWITCHES.parent.mkdir(parents=True, exist_ok=True)
+        SWITCHES.write_text(json.dumps(merged_sw, indent=2) + "\n", encoding="utf-8")
+        self.auto_hw_configured = True
+
+    def _update_hero_art(self):
+        self._hero_resize_job = None
+        if not (hasattr(self, "hero_label") and self.hero_label.winfo_exists() and self.fonts.pil):
+            return
+        game = game_folder(self.folders)
+        if not any((game / p).is_file() for p in ART):
+            game = discover_game_folder(self.folders, require_eboot=False) or game
+        ok_install = not self.ready_message
+        ok_upd = game_has_update(self.folders)
+        badge = self.t("game_ok_short") if (ok_install and ok_upd) else (
+            self.t("game_warn_short") if ok_install else self.t("game_missing_short")
+        )
+        col = OK if (ok_install and ok_upd) else (ACCENT if ok_install else ERROR)
+        tier_lbl = self.t("hw_tier_" + self.hw_profile["tier"])
+        hw_badge = f"{self.hw_profile['gpu']} · {tier_lbl}"
+        self._hero_img = self.fonts.hero_banner_photo(
+            self._hero_w, 166, game, "REMASTERED · PC PORT", self._pipeline_summary(),
+            hw_badge=hw_badge, status_badge=badge, status_color=col
+        )
+        self.hero_label.configure(image=self._hero_img)
+
+    def _update_live_summaries(self):
+        summary = self._pipeline_summary()
+        if hasattr(self, "footer_summary") and self.footer_summary.winfo_exists():
+            self.footer_summary.set_text(summary)
+        if hasattr(self, "stat_pipeline_val") and self.stat_pipeline_val.winfo_exists():
+            up = self.upscaler.get()
+            fg_on = self.frame_gen.get()
+            fg_mode = self.fg_mode_labels.get(self.frame_gen_mode.get(), "auto").upper()
+            self.stat_pipeline_val.set_text(f"{up} + {fg_mode} FG" if fg_on else up)
+        if hasattr(self, "hw_rec_lbl") and self.hw_rec_lbl.winfo_exists():
+            tier_txt = self.t("hw_tier_" + self.hw_profile["tier"])
+            self.hw_rec_lbl.set_text(f"{tier_txt} · {summary}")
+        self._update_hero_art()
+
+    def _build_overview_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure((0, 1), weight=1)
+
+        # ---- 4 Stat Summary Cards Row ----
+        stats_row = tk.Frame(frame, bg=BG)
+        stats_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        stats_row.columnconfigure((0, 1, 2, 3), weight=1, uniform="stat")
+
+        game = game_folder(self.folders)
+        eboot_ok = (game / "eboot.bin").is_file()
+        upd_ok = game_has_update(self.folders) if eboot_ok else False
+        game_val = self.t("game_ok_short") if upd_ok else (self.t("game_warn_short") if eboot_ok else self.t("game_missing_short"))
+        game_col = OK if upd_ok else (ACCENT if eboot_ok else ERROR)
+
+        cstats = cache_stats(self.folders.get("cache") or USER / "cache")
+        cache_val = (
+            self.t("cache_files_fmt").format(**cstats)
+            if cstats["files"] else self.t("cache_empty_short")
+        )
+        hw = self.hw_profile
+        hw_val = f"{hw['gpu']}\n{hw['cpus']} CPU · {hw['ram_gb']} GB RAM"
+
+        cards_meta = [
+            (self.t("stat_game"), game_val, game_col, None),
+            (self.t("stat_pipeline"), "", ACCENT_HOT, "stat_pipeline_val"),
+            (self.t("stat_cache"), cache_val, INFO if cstats["files"] else MUTED, "stat_cache_val"),
+            (self.t("stat_hardware"), hw_val, TEXT, "stat_hw_val"),
+        ]
+        for idx, (st_title, st_val, st_col, attr) in enumerate(cards_meta):
+            sc = tk.Frame(stats_row, bg=CARD_BG, highlightbackground=BORDER, highlightthickness=1)
+            sc.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 6, 0))
+            CrispLabel(sc, self.fonts, text=st_title.upper(), bg=CARD_BG, fg=SUBTLE, weight="bold", size=10).pack(
+                anchor="w", padx=14, pady=(10, 2)
+            )
+            lbl = CrispLabel(sc, self.fonts, text=st_val or "—", bg=CARD_BG, fg=st_col, weight="semibold", size=12, wrap=180)
+            lbl.pack(anchor="w", padx=14, pady=(0, 11))
+            if attr:
+                setattr(self, attr, lbl)
+
+        # ---- Automatic Hardware Detection & Optimal Config Card ----
+        hw_card, hw_body = self._make_card(frame, self.t("card_hardware"), subtitle=self.t("hw_auto_desc"))
+        hw_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        hw_body.columnconfigure(0, weight=1)
+        info_col = tk.Frame(hw_body, bg=CARD_BG)
+        info_col.grid(row=0, column=0, sticky="w")
+        self.hw_info_lbl = CrispLabel(info_col, self.fonts, text=format_hw_spec(hw), bg=CARD_BG, fg=TEXT, weight="semibold", size=12, wrap=480)
+        self.hw_info_lbl.pack(anchor="w", pady=(0, 3))
+        self.hw_rec_lbl = CrispLabel(info_col, self.fonts, text="", bg=CARD_BG, fg=ACCENT, weight="regular", size=11, wrap=480)
+        self.hw_rec_lbl.pack(anchor="w")
+        ModernButton(hw_body, self.fonts, self.t("hw_apply_btn"), self.apply_hardware_config,
+                     width=248, height=38, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
+                     ).grid(row=0, column=1, sticky="e", padx=(14, 0))
+
+        # ---- Quick Essentials Card ----
+        q_card, q_body = self._make_card(frame, self.t("card_quick"))
+        q_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._row_combo(q_body, 0, self.t("display"), self.display, list(self.display_labels))
+        self._row_combo(q_body, 1, self.t("resolution"), self.resolution, list(self.resolution_labels))
+        self._row_combo(q_body, 2, self.t("fps"), self.fps, self.fps_choices)
+        self._row_combo(q_body, 3, self.t("upscaler"), self.upscaler, list(self.upscaler_labels), "upscaler")
+        self._row_combo(q_body, 4, self.t("quality"), self.preset, list(self.preset_labels), "quality")
+        self._row_toggle(q_body, 5, self.t("frame_gen"), self.frame_gen, "frame_gen")
+        self._row_combo(q_body, 6, self.t("frame_gen_mode"), self.frame_gen_mode,
+                        list(self.fg_mode_labels), "frame_gen_mode")
+        self._row_combo(q_body, 7, self.t("vsync"), self.vsync, list(self.vsync_labels), "vsync")
+        self._row_toggle(q_body, 8, self.t("show_fps"), self.show_fps)
+        return frame
+
+    def apply_hardware_config(self):
+        """Re-detects host hardware and applies the optimal configuration cleanly."""
+        self.hw_profile = detect_hardware_profile()
+        hw = self.hw_profile
+        rec_ini, rec_sw = recommend_hardware_config(hw, available_upscalers(read_ini()), read_ini())
+        self.saving_blocked = True
+        try:
+            self.display.set(key_for(self.display_labels, rec_ini["display_mode"], self.t("borderless")))
+            self.resolution.set(resolution_label(rec_ini["output_res"]))
+            self.fps.set(rec_ini["fps_limit"])
+            self.upscaler.set(key_for(self.upscaler_labels, rec_ini["upscaler"], self.t("off")))
+            self.preset.set(key_for(self.preset_labels, rec_ini["preset"], self.t("q_native")))
+            self.frame_gen.set(bool(rec_ini["frame_gen"]))
+            self.frame_gen_mode.set(key_for(self.fg_mode_labels, rec_ini["frame_gen_mode"], self.t("fg_auto")))
+            self.frames_queued.set(key_for(self.fq_labels, rec_ini["frames_queued"], self.t("fq_1")))
+            self.live_resolution.set(key_for(self.lr_labels, rec_ini["live_resolution"], self.t("lr_0")))
+            self.object_motion.set(bool(rec_ini["object_motion"]))
+            self.jitter.set(bool(rec_ini["jitter"]))
+            self.reactive.set(bool(rec_ini["reactive"]))
+            self.sharpen.set(bool(rec_ini["sharpen"]))
+            self.sharpness_pct.set(int(round(float(rec_ini["sharpness"]) * 100)))
+            self.fsr1.set(bool(rec_ini["fsr1"]))
+            self.rcas.set(bool(rec_ini["rcas"]))
+            self.rcas_strength.set(int(rec_ini["rcas_strength"]))
+            self.aniso.set(key_for(self.aniso_labels, rec_ini["anisotropic_filter"], self.t("aniso_off")))
+            self.extra_shadows.set(bool(rec_ini["fire_shadows"]))
+            self.deferred_readback.set(bool(rec_ini["deferred_readback"]))
+            self.stale_readback.set(bool(rec_ini["stale_readback"]))
+            self.pro_shadows.set(bool(rec_sw["pro_shadows"]))
+            self.ambient_half.set(bool(rec_sw["ambient_half"]))
+            self.quarter_depth.set(bool(rec_sw["quarter_depth"]))
+            self.low_vram.set(key_for(self.vram_labels, rec_sw["low_vram"], self.t("vram_auto")))
+            self.volumetric_rays.set(bool(rec_sw["volumetric_rays"]))
+            self.background_shaders.set(bool(rec_sw["background_shaders"]))
+            self.job_sleep.set(bool(rec_sw["job_sleep"]))
+        finally:
+            self.saving_blocked = False
+        self.auto_hw_configured = True
+        if hasattr(self, "hw_info_lbl") and self.hw_info_lbl.winfo_exists():
+            self.hw_info_lbl.set_text(format_hw_spec(hw))
+        if hasattr(self, "stat_hw_val") and self.stat_hw_val.winfo_exists():
+            self.stat_hw_val.set_text(f"{hw['gpu']}\n{hw['cpus']} CPU · {hw['ram_gb']} GB RAM")
+        self.save()
+        self._flash_status(self.t("hw_applied").format(hw["gpu"]))
+
+    def _flash_status(self, message):
+        self._status_flash = message
+        if self._status_flash_after is not None:
+            try:
+                self.after_cancel(self._status_flash_after)
+            except tk.TclError:
+                pass
+        self.show_state(self.process is not None and self.process.poll() is None)
+
+        def _clear():
+            self._status_flash = None
+            self._status_flash_after = None
+            if self.winfo_exists():
+                self.show_state(self.process is not None and self.process.poll() is None)
+
+        self._status_flash_after = self.after(3200, _clear)
+
+    def _build_graphics_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        c1, b1 = self._make_card(frame, self.t("card_display"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self._row_combo(b1, 0, self.t("display"), self.display, list(self.display_labels))
+        self._row_combo(b1, 1, self.t("resolution"), self.resolution, list(self.resolution_labels))
+        self._row_combo(b1, 2, self.t("fps"), self.fps, self.fps_choices)
+        self._row_combo(b1, 3, self.t("vsync"), self.vsync, list(self.vsync_labels), "vsync")
+        self._row_combo(b1, 4, self.t("frames_queued"), self.frames_queued, list(self.fq_labels))
+        self._row_combo(b1, 5, self.t("live_resolution"), self.live_resolution, list(self.lr_labels))
+        self._row_toggle(b1, 6, self.t("show_fps"), self.show_fps)
+
+        c2, b2 = self._make_card(frame, self.t("card_upscaling"))
+        c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        self._row_combo(b2, 0, self.t("upscaler"), self.upscaler, list(self.upscaler_labels), "upscaler")
+        self._row_combo(b2, 1, self.t("quality"), self.preset, list(self.preset_labels), "quality")
+        self._row_toggle(b2, 2, self.t("frame_gen"), self.frame_gen, "frame_gen")
+        self._row_combo(b2, 3, self.t("frame_gen_mode"), self.frame_gen_mode,
+                        list(self.fg_mode_labels), "frame_gen_mode")
+        self._row_toggle(b2, 4, self.t("object_motion"), self.object_motion, "object_motion_info")
+        self._row_toggle(b2, 5, self.t("jitter"), self.jitter, "jitter_info")
+        self._row_toggle(b2, 6, self.t("reactive"), self.reactive, "reactive_info")
+        self._row_toggle(b2, 7, self.t("sharpen"), self.sharpen, "sharpen_info")
+        self._row_slider(b2, 8, self.t("sharpness"), self.sharpness_pct, 0, 200, step=5, suffix="%")
+
+        c3, b3 = self._make_card(frame, self.t("card_rcas"))
+        c3.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self._row_toggle(b3, 0, self.t("fsr1"), self.fsr1, "fsr1_info")
+        self._row_toggle(b3, 1, self.t("rcas"), self.rcas, "rcas_info")
+        self._row_slider(b3, 2, self.t("rcas_strength"), self.rcas_strength, 0, 100, step=5, suffix="%")
+        self._row_combo(b3, 3, self.t("aniso"), self.aniso, list(self.aniso_labels), "aniso")
+        return frame
+
+    def _build_lighting_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        c1, b1 = self._make_card(frame, self.t("card_memory"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self._row_combo(b1, 0, self.t("vram"), self.low_vram, list(self.vram_labels), "vram",
+                        command=self.change_vram)
+        self._row_toggle(b1, 1, self.t("ambient_half"), self.ambient_half, "ambient_half")
+        self._row_toggle(b1, 2, self.t("quarter_depth"), self.quarter_depth, "quarter_depth")
+
+        c2, b2 = self._make_card(frame, self.t("card_lighting"))
+        c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        self._row_toggle(b2, 0, self.t("pro_shadows"), self.pro_shadows, "pro_shadows")
+        self._row_toggle(b2, 1, self.t("volumetric_rays"), self.volumetric_rays, "volumetric_rays")
+        self._row_toggle(b2, 2, self.t("extra_shadows"), self.extra_shadows, "extra_shadows")
+
+        c3, b3 = self._make_card(frame, self.t("card_distance"))
+        c3.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        self._row_slider(b3, 0, self.t("fade_distance"), self.fade_distance, 100, 400, step=25, suffix="%")
+        self._row_slider(b3, 1, self.t("sun_shadow_distance"), self.sun_shadow_distance, 100, 300, step=25, suffix="%")
+        self._row_slider(b3, 2, self.t("light_shadow_distance"), self.light_shadow_distance, 100, 300, step=25, suffix="%")
+
+        c4, b4 = self._make_card(frame, self.t("card_post"), subtitle=self.t("post_note"))
+        c4.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        for idx, name in enumerate(POST_EFFECTS):
+            def on_post(n=name):
+                if self.post_vars[n].get():
+                    self.post_off.discard(n)
+                else:
+                    self.post_off.add(n)
+                self.save_post_effects()
+            self._row_toggle(b4, idx, self.t("post_" + name), self.post_vars[name], command=on_post)
+
+        btn_row = tk.Frame(b4, bg=CARD_BG)
+        btn_row.grid(row=len(POST_EFFECTS), column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        def set_all_post(enabled):
+            self.saving_blocked = True
+            for n in POST_EFFECTS:
+                self.post_vars[n].set(enabled)
+                (self.post_off.discard if enabled else self.post_off.add)(n)
+            self.saving_blocked = False
+            self.save_post_effects()
+
+        ModernButton(btn_row, self.fonts, self.t("post_all_on"), lambda: set_all_post(True),
+                     width=155, height=34, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+                     ).pack(side="left", padx=(0, 10))
+        ModernButton(btn_row, self.fonts, self.t("post_all_off"), lambda: set_all_post(False),
+                     width=210, height=34, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
+                     ).pack(side="left")
+        return frame
+
+    def _build_optimizations_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        c1, b1 = self._make_card(frame, self.t("card_cache"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self._row_toggle(b1, 0, self.t("background_shaders"), self.background_shaders, "background_shaders")
+        cache_dir = self.folders.get("cache") or str(USER / "cache")
+        stats = cache_stats(cache_dir)
+        cache_txt = self.t("cache_dirs_fmt").format(**stats) if stats["files"] else self.t("cache_empty_short")
+        self._tab_cache_status = CrispLabel(b1, self.fonts, text=cache_txt, bg=CARD_BG, fg=MUTED, size=11, wrap=700)
+        self._tab_cache_status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 8))
+
+        c_btns = tk.Frame(b1, bg=CARD_BG)
+        c_btns.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        pre_busy = [False]
+
+        def run_inline_precompile():
+            if game_running():
+                self._tab_cache_status.set_text(self.t("precompile_running"), fg=ERROR)
+                return
+            if pre_busy[0]:
+                return
+            pre_busy[0] = True
+            self._tab_cache_status.set_text(self.t("precompile_working"), fg=ACCENT)
+            cdir = self.folders.get("cache") or str(USER / "cache")
+            gdir = self.folders.get("game") or str(GAME)
+            res = self.resolution_labels.get(self.resolution.get(), "1920x1080")
+
+            def done(ok, info):
+                pre_busy[0] = False
+                if not self.winfo_exists():
+                    return
+                if ok:
+                    self._tab_cache_status.set_text(self.t("precompile_done").format(**info), fg=OK)
+                    st = cache_stats(cdir)
+                    if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
+                        txt = self.t("cache_files_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+                        self.stat_cache_val.set_text(txt)
+                else:
+                    self._tab_cache_status.set_text(self.t("precompile_failed"), fg=ERROR)
+
+            def worker():
+                try:
+                    ok, info = run_precompile_cache(cdir, game_dir=gdir, resolution=res)
+                except Exception as exc:
+                    ok, info = False, {"error": str(exc)}
+                self.after(0, lambda: done(ok, info))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def run_inline_clear():
+            if game_running():
+                self._tab_cache_status.set_text(self.t("clear_running"), fg=ERROR)
+                return
+            cdir = self.folders.get("cache") or str(USER / "cache")
+            entries = cache_entries(cdir)
+            if not entries:
+                self._tab_cache_status.set_text(self.t("clear_empty"), fg=MUTED)
+                return
+            if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=self):
+                return
+            ok = recycle(entries)
+            self._tab_cache_status.set_text(self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
+            if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
+                self.stat_cache_val.set_text(self.t("cache_empty_short") if ok else "Error")
+
+        ModernButton(c_btns, self.fonts, self.t("precompile_cache"), run_inline_precompile,
+                     width=210, height=36, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=11
+                     ).pack(side="left", padx=(0, 10))
+        ModernButton(c_btns, self.fonts, self.t("clear_cache"), run_inline_clear,
+                     width=155, height=36, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+                     ).pack(side="left")
+
+        c2, b2 = self._make_card(frame, self.t("card_runtime"))
+        c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        self._row_toggle(b2, 0, self.t("job_sleep"), self.job_sleep, "job_sleep")
+        self._row_toggle(b2, 1, self.t("stale_readback"), self.stale_readback, "stale_readback_info")
+        self._row_toggle(b2, 2, self.t("deferred_readback"), self.deferred_readback, "deferred_readback_info")
+        self._row_toggle(b2, 3, self.t("profile"), self.profile, "profile")
+
+        hw = self.hw_profile
+        hw_note = self.t("hw_tuning_note").format(hw["gpu"], hw["os"])
+        c3, b3 = self._make_card(frame, self.t("card_hw_tuning"), subtitle=hw_note)
+        c3.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        for idx, (env_name, on_v, off_v) in enumerate(HARDWARE_OVERRIDES):
+            var = self.hw_override_vars[env_name]
+
+            def on_hw(e=env_name, on_val=on_v, off_val=off_v, v=var):
+                chosen = self.tri_labels.get(v.get(), "auto")
+                if chosen == "on":
+                    self.overrides[e] = on_val
+                elif chosen == "off":
+                    self.overrides[e] = off_val
+                else:
+                    self.overrides.pop(e, None)
+                self.save()
+
+            self._row_combo(b3, idx, self.t("hw_" + env_name), var, list(self.tri_labels), command=on_hw, width=14)
+
+        c4, b4 = self._make_card(frame, self.t("card_startup"))
+        c4.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        ModernButton(b4, self.fonts, self.t("open_advanced_debug"), self.open_debug,
+                     width=340, height=38, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=12
+                     ).grid(row=0, column=0, sticky="w", pady=4)
+        return frame
+
+    def _build_controls_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        c1, b1 = self._make_card(frame, self.t("card_overlay"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self._row_slider(b1, 0, self.t("ov_scale"), self.overlay_scale, 75, 200, step=5, suffix="%")
+        self._row_slider(b1, 1, self.t("ov_opacity"), self.overlay_opacity, 0, 100, step=5, suffix="%")
+        self._row_combo(b1, 2, self.t("ov_corner"), self.overlay_corner, list(self.ov_corner_labels))
+        self._row_combo(b1, 3, self.t("ov_layout"), self.overlay_layout, list(self.ov_layout_labels))
+
+        c2, b2 = self._make_card(frame, self.t("card_overlay_items"))
+        c2.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        b2.columnconfigure((0, 1), weight=1)
+        ov_label_keys = {
+            "overlay_fps": "ov_fps", "overlay_frametime": "ov_frametime", "overlay_upscaler": "ov_upscaler",
+            "overlay_gpu": "ov_gpu", "overlay_cpu": "ov_cpu", "overlay_ram": "ov_ram", "overlay_vram": "ov_vram",
+        }
+        for i, key in enumerate(OVERLAY_KEYS):
+            tog = ModernToggle(b2, self.fonts, self.t(ov_label_keys[key]), self.overlay_vars[key],
+                               command=self.save, bg=CARD_BG, wrap=240)
+            tog.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 14, 0), pady=4)
+
+        c3, b3 = self._make_card(frame, self.t("card_controls"), subtitle=self.t("controls_card_hint"))
+        c3.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self._row_toggle(b3, 0, self.t("aim_assist"), self.aim_assist)
+        self._row_toggle(b3, 1, self.t("flashlight_fix"), self.flashlight_fix)
+        self._row_toggle(b3, 2, self.t("vibration"), self.vibration)
+        self._row_combo(b3, 3, self.t("prompts"), self.prompts, list(self.prompt_labels))
+        self._row_combo(b3, 4, self.t("menu_shortcut"), self.menu_shortcut, list(self.shortcut_labels))
+        ModernButton(b3, self.fonts, self.t("open_controls_editor"), self.open_controls,
+                     width=340, height=40, bg=CARD_ALT, fg=ACCENT, border=ACCENT, outer_bg=CARD_BG, size=12
+                     ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        return frame
+
+    def _build_files_tab(self):
+        frame = tk.Frame(self.page_host, bg=BG)
+        frame.columnconfigure(0, weight=1)
+
+        c1, b1 = self._make_card(frame, self.t("card_fork"))
+        c1.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        CrispLabel(b1, self.fonts, text=self.t("fork_desc"), bg=CARD_BG, fg=TEXT, size=12, wrap=800).pack(
+            anchor="w", pady=(0, 10)
+        )
+        tk.Frame(b1, bg=BORDER, height=1).pack(fill="x", pady=(4, 10))
+        CrispLabel(b1, self.fonts, text=self.t("credits_title"), bg=CARD_BG, fg=ACCENT, weight="semibold", size=12).pack(
+            anchor="w", pady=(0, 4)
+        )
+        CrispLabel(b1, self.fonts, text=self.t("credits_body"), bg=CARD_BG, fg=MUTED, size=11, wrap=800).pack(anchor="w")
+
+        c2, b2 = self._make_card(frame, self.t("card_folders"), subtitle=self.t("folders_note"))
+        c2.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        for idx, (key, (label_key, default_path)) in enumerate(FOLDERS.items()):
+            self.folder_row(b2, idx, key, label_key, default_path, bg=CARD_BG)
+
+        sc_bar = tk.Frame(b2, bg=CARD_BG)
+        sc_bar.grid(row=len(FOLDERS), column=0, sticky="ew", pady=(10, 0))
+        sc_msg = CrispLabel(sc_bar, self.fonts, text="", bg=CARD_BG, fg=MUTED, size=11, wrap=460)
+
+        def make_sc():
+            ok = bool(game_shortcut(game_folder(self.folders)))
+            sc_msg.set_text(self.t("shortcut_ok" if ok else "shortcut_na"), fg=OK if ok else MUTED)
+
+        ModernButton(sc_bar, self.fonts, self.t("create_shortcut"), make_sc,
+                     width=210, height=34, bg=CARD_ALT, fg=TEXT, border=BORDER, outer_bg=CARD_BG, size=11
+                     ).pack(side="left", padx=(0, 12))
+        sc_msg.pack(side="left")
+        return frame
+
+    def style(self):
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("TCombobox", fieldbackground=CARD_ALT, background=BORDER, foreground=TEXT,
+                        arrowcolor=ACCENT, bordercolor=BORDER, lightcolor=CARD_ALT, darkcolor=CARD_ALT,
+                        selectbackground=CARD_ALT, selectforeground=TEXT, padding=5)
+        style.map("TCombobox", fieldbackground=[("readonly", CARD_ALT)], foreground=[("readonly", TEXT)],
+                  selectbackground=[("readonly", CARD_ALT)], selectforeground=[("readonly", TEXT)],
+                  bordercolor=[("focus", ACCENT), ("hover", "#3b4760")])
+        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure("TNotebook.Tab", background=CARD_BG, foreground=MUTED, padding=(14, 6), borderwidth=0)
+        style.map("TNotebook.Tab", background=[("selected", CARD_ALT)], foreground=[("selected", ACCENT)])
+        style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=SIDEBAR_BG, arrowcolor=MUTED,
+                        bordercolor=SIDEBAR_BG, relief="flat")
+        style.configure("Dark.Vertical.TScrollbar", background=BORDER, troughcolor=BG, arrowcolor=MUTED,
+                        bordercolor=BG, relief="flat")
+        style.map("Dark.Vertical.TScrollbar", background=[("active", ACCENT)])
+        self.option_add("*TCombobox*Listbox.background", CARD_ALT)
+        self.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.option_add("*TCombobox*Listbox.selectForeground", BG)
 
     def change_language(self):
         self.language = self.ui_labels[self.ui_language.get()]
@@ -3555,50 +5837,103 @@ class Launcher(tk.Tk):
         self.save()
 
     def vsync_ini(self):
-        """The VSync list's entry as tlou.ini keys: vsync and that state's mode (the other
-        state's mode stays as it is, for the in-game VSync switch)."""
+        """The VSync list's entry as tlou.ini keys: vsync and that state's mode."""
         state, key, value = VSYNC_MODES[self.vsync_labels.get(self.vsync.get(), "vs_mailbox")]
         return {"vsync": state, key: value}
 
     def save(self):
-        write_ini({"display_mode": self.display_labels[self.display.get()],
-                   "output_res": self.resolution_labels[self.resolution.get()],
-                   "fps_limit": self.fps.get(), "upscaler": self.upscaler_labels[self.upscaler.get()],
-                   "preset": self.preset_labels[self.preset.get()], **self.vsync_ini(),
-                   "anisotropic_filter": self.aniso_labels[self.aniso.get()],
-                   "show_fps": int(self.show_fps.get()), "fire_shadows": int(self.extra_shadows.get()),
-                   "system_language": self.system_labels[self.system_language.get()]})
+        if getattr(self, "saving_blocked", False):
+            return
+        ini_updates = {
+            "display_mode": self.display_labels[self.display.get()],
+            "output_res": self.resolution_labels[self.resolution.get()],
+            "fps_limit": self.fps.get(),
+            "upscaler": self.upscaler_labels[self.upscaler.get()],
+            "preset": self.preset_labels[self.preset.get()],
+            "frame_gen": int(self.frame_gen.get()),
+            "frame_gen_mode": self.fg_mode_labels[self.frame_gen_mode.get()],
+            **self.vsync_ini(),
+            "frames_queued": self.fq_labels[self.frames_queued.get()],
+            "live_resolution": self.lr_labels[self.live_resolution.get()],
+            "object_motion": int(self.object_motion.get()),
+            "jitter": int(self.jitter.get()),
+            "reactive": int(self.reactive.get()),
+            "sharpen": int(self.sharpen.get()),
+            "sharpness": f"{self.sharpness_pct.get() / 100.0:.2f}",
+            "fsr1": int(self.fsr1.get()),
+            "rcas": int(self.rcas.get()),
+            "rcas_strength": int(self.rcas_strength.get()),
+            "anisotropic_filter": self.aniso_labels[self.aniso.get()],
+            "show_fps": int(self.show_fps.get()),
+            "fire_shadows": int(self.extra_shadows.get()),
+            "fade_distance": int(self.fade_distance.get()),
+            "sun_shadow_distance": int(self.sun_shadow_distance.get()),
+            "light_shadow_distance": int(self.light_shadow_distance.get()),
+            "deferred_readback": int(self.deferred_readback.get()),
+            "stale_readback": int(self.stale_readback.get()),
+            "overlay_scale": int(self.overlay_scale.get()),
+            "overlay_opacity": int(self.overlay_opacity.get()),
+            "overlay_corner": self.ov_corner_labels[self.overlay_corner.get()],
+            "overlay_layout": self.ov_layout_labels[self.overlay_layout.get()],
+            "aim_assist": int(self.aim_assist.get()),
+            "flashlight_fix": int(self.flashlight_fix.get()),
+            "vibration": int(self.vibration.get()),
+            "prompts": self.prompt_labels[self.prompts.get()],
+            "menu_shortcut": self.shortcut_labels[self.menu_shortcut.get()],
+            "system_language": self.system_labels[self.system_language.get()],
+        }
+        for key in OVERLAY_KEYS:
+            ini_updates[key] = int(self.overlay_vars[key].get())
+        write_ini(ini_updates)
         SWITCHES.write_text(json.dumps({**self.switches(), "ui_language": self.language, "folders": self.folders,
-                                        "overrides": self.overrides},
+                                        "overrides": self.overrides, "auto_hardware_configured": True,
+                                        "auto_hardware_tier": self.hw_profile["tier"]},
                                        indent=2) + "\n", encoding="utf-8")
+        self._update_live_summaries()
 
     def refresh(self):
-        """Keeps JOGAR and the status line current, also for a game started some other way."""
+        """Keeps PLAY and the status bar current, also for a game started some other way."""
         def check():
             running = self.process is not None and self.process.poll() is None or game_running()
-            self.after(0, lambda: self.show_state(running))
+            try:
+                if self.winfo_exists():
+                    self.after(0, lambda: self.winfo_exists() and self.show_state(running))
+            except (tk.TclError, RuntimeError):
+                pass
         threading.Thread(target=check, daemon=True).start()
-        self.after(2000, self.refresh)
+        try:
+            if self.winfo_exists():
+                self.after(2000, self.refresh)
+        except (tk.TclError, RuntimeError):
+            pass
 
     def show_state(self, running):
-        # probe_tlou.py deleted the file at the start: the menu's choices go back once it runs.
         if running and not self.was_running and self.disabled:
             self.after(3000, lambda: write_toggles(toggle_mask(self.disabled)))
         self.was_running = running
         if self.ready_message:
-            self.canvas.itemconfigure(self.status, text=self.ready_message, fill=ERROR)
+            self.status_dot.itemconfigure("dot", fill=ERROR)
+            self.status_label.set_text(self.ready_message, fg=ERROR)
             self.play_button.config(state="disabled", text=self.t("play"), bg=DISABLED)
         elif self.update_busy and self.update_note:
-            self.canvas.itemconfigure(self.status, text=self.note(), fill=MUTED)
+            self.status_dot.itemconfigure("dot", fill=INFO)
+            self.status_label.set_text(self.note(), fg=MUTED)
             self.play_button.config(state="disabled", text=self.t("play"), bg=DISABLED)
         elif running:
-            self.canvas.itemconfigure(self.status, text=self.t("running").capitalize(), fill=MUTED)
+            self.status_dot.itemconfigure("dot", fill=INFO)
+            self.status_label.set_text(self.t("running").capitalize(), fg=MUTED)
             self.play_button.config(state="disabled", text=self.t("running"), bg=DISABLED)
+        elif self._status_flash:
+            self.status_dot.itemconfigure("dot", fill=ACCENT)
+            self.status_label.set_text(self._status_flash, fg=ACCENT_HOT)
+            self.play_button.config(state="normal", text=self.t("play"), bg=ACCENT)
         elif self.update_note:
-            self.canvas.itemconfigure(self.status, text=self.note(), fill=ACCENT)
+            self.status_dot.itemconfigure("dot", fill=ACCENT)
+            self.status_label.set_text(self.note(), fg=ACCENT)
             self.play_button.config(state="normal", text=self.t("play"), bg=ACCENT)
         else:
-            self.canvas.itemconfigure(self.status, text=self.t("ready"), fill=MUTED)
+            self.status_dot.itemconfigure("dot", fill=OK)
+            self.status_label.set_text(self.t("ready"), fg=TEXT)
             self.play_button.config(state="normal", text=self.t("play"), bg=ACCENT)
 
     def play(self):
@@ -3612,7 +5947,6 @@ class Launcher(tk.Tk):
         if self.profile.get():
             Path(PROFILE_ENV["GOW3_DUMP_DIR"]).mkdir(parents=True, exist_ok=True)
         RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
-        # 0x08000000 is CREATE_NO_WINDOW: a Windows flag, and POSIX refuses a nonzero creationflags.
         kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
         with RUN_LOG.open("w", encoding="utf-8") as output:
             self.process = subprocess.Popen(
@@ -3624,9 +5958,6 @@ class Launcher(tk.Tk):
         return self.t(key).format(*values)
 
     def check_updates(self):
-        """Looks for a newer release in the background; a copy run from the source tree (no VERSION)
-        is never updated, nor one RecompLauncher started (it updates the port itself). Offline or
-        GitHub's rate limit: nothing is shown."""
         current = updater.installed_version(ROOT)
         if current is None or self.update_busy or updater.managed():
             return
@@ -3635,7 +5966,7 @@ class Launcher(tk.Tk):
         def work():
             try:
                 result.append(updater.latest_release(current))
-            except Exception:   # offline, rate limit, a bad answer: try again next start
+            except Exception:
                 result.append(None)
 
         def done():
@@ -3651,13 +5982,15 @@ class Launcher(tk.Tk):
         self.after(250, done)
 
     def sync_update_button(self):
-        """Shows the update button beside PLAY once a newer release was found (also after build())."""
+        """Shows the update button beside PLAY once a newer release was found."""
         if not self.update_release:
-            self.update_button.place_forget()
+            self.update_button.pack_forget()
             return
-        self.update_button.config(text=self.t("update_button").format(updater.version_text(self.update_release["version"])),
-                                  state="disabled" if self.update_busy else "normal")
-        self.update_button.place(x=self.WIDTH - 300 - 192, y=self.HEIGHT - 88, width=180, height=52)
+        self.update_button.config(
+            text=self.t("update_button").format(updater.version_text(self.update_release["version"])),
+            state="disabled" if self.update_busy else "normal"
+        )
+        self.update_button.pack(side="left", padx=(0, 10), before=self.play_button)
 
     def install_update(self):
         release = self.update_release
@@ -3826,8 +6159,12 @@ class Launcher(tk.Tk):
         tabs = ttk.Notebook(window)
         tabs.pack(fill="both", expand=True, padx=14, pady=14)
         # Aim assist (aim_assist in tlou.ini; tools/probe_tlou.py patches the game's aim settings
-        # at start): one switch, shown in the Controller and Mouse tabs.
-        self.aim_assist = tk.BooleanVar(value=read_ini().get("aim_assist", "1") != "0")
+        # at start): one switch, shown in the Controller and Mouse tabs (synced with main tab).
+        ini_now = read_ini()
+        if hasattr(self, "aim_assist") and isinstance(self.aim_assist, tk.BooleanVar):
+            self.aim_assist.set(ini_now.get("aim_assist", "1") != "0")
+        else:
+            self.aim_assist = tk.BooleanVar(value=ini_now.get("aim_assist", "1") != "0")
         self.pad_tab(window, tabs)
         self.keys_tab(window, tabs)
         self.mouse_tab(tabs)
@@ -3854,7 +6191,8 @@ class Launcher(tk.Tk):
                  font=("Segoe UI Semibold", 9)).pack(anchor="w", padx=14, pady=(10, 2))
         row = tk.Frame(card, bg=BG)
         row.pack(anchor="w", fill="x", padx=12, pady=(0, 12))
-        vibration = tk.BooleanVar(value=read_ini().get("vibration", "1") != "0")
+        vibration = self.vibration if hasattr(self, "vibration") else tk.BooleanVar(value=read_ini().get("vibration", "1") != "0")
+        vibration.set(read_ini().get("vibration", "1") != "0")
         state = {"reader": None, "held": set(), "flash": {}, "lookup": {}, "walk_toggle": False, "walk_speed": 0.75,
                  "walking": False, "walk_was": False, "job": None}
 
@@ -3897,7 +6235,8 @@ class Launcher(tk.Tk):
 
         # Flashlight (flashlight_fix in tlou.ini; tools/probe_tlou.py applies the "Flashlight Does Not
         # Turn Off" cheat at start when on, the default).
-        flashlight = tk.BooleanVar(value=read_ini().get("flashlight_fix", "1") != "0")
+        flashlight = self.flashlight_fix if hasattr(self, "flashlight_fix") else tk.BooleanVar(value=read_ini().get("flashlight_fix", "1") != "0")
+        flashlight.set(read_ini().get("flashlight_fix", "1") != "0")
 
         def save_flashlight():
             write_ini({"flashlight_fix": int(flashlight.get())})
@@ -3958,10 +6297,17 @@ class Launcher(tk.Tk):
         current = read_ini().get("prompts", "auto").strip().lower()
         current = older.get(current, current)
         icons = tk.StringVar(value=current if current in known_icons else "auto")
+
+        def save_icons():
+            val = icons.get()
+            write_ini({"prompts": val})
+            if hasattr(self, "prompts") and hasattr(self, "prompt_labels"):
+                self.prompts.set(key_for(self.prompt_labels, val, self.t("pr_auto")))
+
         for value, text in (("auto", "Automático"), ("keyboard", "Teclado e mouse"), ("playstation", "PlayStation"),
                             ("xbox", "Xbox"), ("controller", "Do controle conectado")):
             tk.Radiobutton(icons_row, text=self.debug_text(text), variable=icons, value=value,
-                           command=lambda: write_ini({"prompts": icons.get()}), bg=BG, fg=TEXT, selectcolor=PANEL,
+                           command=save_icons, bg=BG, fg=TEXT, selectcolor=PANEL,
                            activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
                            highlightthickness=0, takefocus=0).pack(side="left", padx=(0, 12))
         tk.Label(icons_card, text=self.debug_text(
@@ -4603,16 +6949,33 @@ class Launcher(tk.Tk):
         tk.Label(window, text=self.t("folders_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
                  wraplength=640).grid(row=len(FOLDERS), column=0, columnspan=3, sticky="w", padx=16, pady=(4, 14))
 
-    def folder_row(self, window, row, key, text, default):
-        area = tk.Frame(window, bg=BG)
-        area.grid(row=row, column=0, sticky="ew", padx=16, pady=(12, 4))
+    def folder_row(self, window, row, key, text, default, bg=BG):
+        area = tk.Frame(window, bg=bg)
+        area.grid(row=row, column=0, sticky="ew", padx=0 if bg == CARD_BG else 16, pady=(10, 4))
         area.columnconfigure(0, weight=1)
-        tk.Label(area, text=text and self.t(text), bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 9)).grid(row=0, column=0, sticky="w")
+        entry_bg = CARD_ALT if bg == CARD_BG else PANEL
+        tk.Label(area, text=text and self.t(text), bg=bg, fg=ACCENT, font=("Segoe UI Semibold", 9)).grid(
+            row=0, column=0, sticky="w", pady=(0, 3)
+        )
         shown = tk.StringVar(value=self.folders.get(key) or str(default))
-        tk.Entry(area, textvariable=shown, state="readonly", readonlybackground=PANEL, fg=TEXT, bd=0, width=70,
-                 font=("Segoe UI", 10)).grid(row=1, column=0, sticky="ew", ipady=4)
-        error = tk.Label(area, bg=BG, fg=ERROR, font=("Segoe UI", 9), justify="left", wraplength=560)
-        error.grid(row=2, column=0, sticky="w")
+        tk.Entry(area, textvariable=shown, state="readonly", readonlybackground=entry_bg, fg=TEXT, bd=0,
+                 highlightthickness=1, highlightbackground=BORDER, relief="flat", width=62,
+                 font=("Segoe UI", 10)).grid(row=1, column=0, sticky="ew", ipady=5)
+        btn_bar = tk.Frame(area, bg=bg)
+        btn_bar.grid(row=2, column=0, sticky="w", pady=(6, 0))
+        error = tk.Label(area, bg=bg, fg=ERROR, font=("Segoe UI", 9), justify="left", wraplength=640)
+        error.grid(row=3, column=0, sticky="w", pady=(3, 0))
+
+        def sync_cache_widgets():
+            if key != "cache":
+                return
+            st = cache_stats(shown.get())
+            if hasattr(self, "stat_cache_val") and self.stat_cache_val.winfo_exists():
+                txt = self.t("cache_files_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+                self.stat_cache_val.set_text(txt, fg=INFO if st["files"] else MUTED)
+            if hasattr(self, "_tab_cache_status") and self._tab_cache_status.winfo_exists():
+                txt = self.t("cache_dirs_fmt").format(**st) if st["files"] else self.t("cache_empty_short")
+                self._tab_cache_status.set_text(txt, fg=MUTED)
 
         def change(value):
             if key == "game" and value and not (Path(value) / "eboot.bin").is_file():
@@ -4625,19 +6988,22 @@ class Launcher(tk.Tk):
                 self.folders.pop(key, None)
             shown.set(value or str(default))
             self.save()
+            sync_cache_widgets()
             if key == "game":
+                if getattr(window, "game_status", None) and window.winfo_exists():
+                    window.game_status()
                 self.art = load_art(self.WIDTH, self.HEIGHT, game_folder(self.folders))
                 self.set_icon()
                 self.build()
-            if key == "game" and getattr(window, "game_status", None):
-                window.game_status()
 
         if key == "game":
-            status = tk.Label(area, font=("Segoe UI Semibold", 9), bg=BG, justify="left", wraplength=560)
-            status.grid(row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
+            status = tk.Label(area, font=("Segoe UI Semibold", 9), bg=bg, justify="left", wraplength=640)
+            status.grid(row=4, column=0, sticky="w", pady=(2, 0))
 
             def game_status():
                 """Green when the game's executable is 1.11's or update 1.11 sits next to it, else red."""
+                if not status.winfo_exists():
+                    return
                 found = game_has_update(self.folders)
                 status.config(text=self.t("game_update_found" if found else "game_update_missing"),
                               fg=OK if found else ERROR)
@@ -4646,9 +7012,21 @@ class Launcher(tk.Tk):
             game_status()
 
         def browse():
-            chosen = filedialog.askdirectory(parent=window, initialdir=shown.get())
+            chosen = filedialog.askdirectory(parent=window.winfo_toplevel(), initialdir=shown.get())
             if chosen:
                 change(str(Path(chosen)))
+
+        def open_dir():
+            target = Path(shown.get())
+            if not target.exists():
+                target.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(target)
+            else:
+                try:
+                    subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
 
         def clear():
             if game_running():
@@ -4658,17 +7036,63 @@ class Launcher(tk.Tk):
             if not entries:
                 error.config(text=self.t("clear_empty"), fg=MUTED)
                 return
-            if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=window):
+            if not messagebox.askyesno(self.t("cache_folder"), self.t("clear_confirm"), parent=window.winfo_toplevel()):
                 return
             ok = recycle(entries)
-            error.config(text=self.t("clear_done" if ok else "clear_failed"), fg=MUTED if ok else ERROR)
+            if error.winfo_exists():
+                error.config(text=self.t("clear_done" if ok else "clear_failed"), fg=OK if ok else ERROR)
+            sync_cache_widgets()
 
-        buttons = [(self.t("browse"), browse), (self.t("default_folder"), lambda: change(""))]
+        precompiling = [False]
+
+        def precompile():
+            if game_running():
+                error.config(text=self.t("precompile_running"), fg=ERROR)
+                return
+            if precompiling[0]:
+                return
+            precompiling[0] = True
+            error.config(text=self.t("precompile_working"), fg=MUTED)
+            cache_dir = shown.get()
+            game_dir = self.folders.get("game") or str(GAME)
+            if hasattr(self, "resolution") and hasattr(self, "resolution_labels"):
+                resolution = self.resolution_labels.get(self.resolution.get())
+            else:
+                resolution = None
+
+            def finish(ok, info):
+                precompiling[0] = False
+                if not window.winfo_exists() or not error.winfo_exists():
+                    return
+                if ok:
+                    error.config(text=self.t("precompile_done").format(**info), fg=OK)
+                    sync_cache_widgets()
+                else:
+                    error.config(text=self.t("precompile_failed"), fg=ERROR)
+
+            def worker():
+                try:
+                    ok, info = run_precompile_cache(cache_dir, game_dir=game_dir, resolution=resolution)
+                except Exception as exc:
+                    ok, info = False, {"error": str(exc)}
+                self.after(0, lambda: finish(ok, info))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        buttons = [
+            (self.t("browse"), browse),
+            (self.t("open_folder"), open_dir),
+            (self.t("default_folder"), lambda: change("")),
+        ]
         if key == "cache":
             buttons.append((self.t("clear_cache"), clear))
+            buttons.append((self.t("precompile_cache"), precompile))
         for column, (label, command) in enumerate(buttons):
-            tk.Button(area, text=label, command=command, bg=PANEL, fg=TEXT, bd=0, cursor="hand2", activebackground="#222",
-                      activeforeground=ACCENT, font=("Segoe UI", 9), padx=10).grid(row=1, column=column + 1, padx=(6, 0), ipady=2)
+            tk.Button(btn_bar, text=label, command=command, bg=CARD_ALT, fg=TEXT, bd=0, cursor="hand2",
+                      activebackground=BORDER, activeforeground=ACCENT, font=("Segoe UI", 9),
+                      highlightthickness=1, highlightbackground=BORDER, padx=10, pady=3).grid(
+                row=0, column=column, padx=(0, 8)
+            )
         area.change = change    # (tests)
 
     def open_log(self):

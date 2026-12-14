@@ -150,6 +150,37 @@ public:
                            AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
     ~PipelineCache();
 
+    struct OfflineWarmOptions {
+        using GcnLookup = std::function<std::span<const u32>(u64 pgm_hash, Shader::HwStage stage)>;
+        GcnLookup lookup_gcn;
+        bool migrate_profile = false;
+        bool retranslate_stale = false;
+        bool pack_blobs = true;
+        bool warm_pipelines = true;
+        u32 threads = 0; ///< 0: automatic worker count
+    };
+    struct OfflineWarmStats {
+        size_t metas_scanned = 0;
+        size_t retranslated = 0;
+        size_t retranslate_skipped = 0;
+        size_t retranslate_failed = 0;
+        size_t pipelines_warmed = 0;
+        size_t pipelines_total = 0;
+        size_t shaders_packed = 0;
+        size_t binaries_packed = 0;
+        u64 driver_cache_bytes = 0;
+        bool profile_updated = false;
+    };
+
+    /// Offline cache warmer/migrator: optionally re-translates cached shaders for the active GPU
+    /// profile/render size, compiles all PipelineKey PSOs into VkPipelineCache / pipeline-binaries,
+    /// flushes disk stores, and builds sequential BlobPacks (`shaders.pack` / `binaries.pack`).
+    OfflineWarmStats WarmCacheOffline(const OfflineWarmOptions& options);
+
+    /// Initializes libgow3gpu's ElfInfo serial and CacheDir out-of-line for headless CLI tools.
+    static void ConfigureHeadlessCache(const std::filesystem::path& cache_root,
+                                       const std::string& serial);
+
     /// Loads the pipelines of earlier sessions. gow3: called by the presenter once the window
     /// can show a loading screen; `progress(done, total)` follows the pipelines read.
     void WarmUp(const std::function<void(u32 done, u32 total)>& progress = {});
@@ -252,6 +283,9 @@ private:
                      const Shader::ShaderParams& params, Shader::RuntimeInfo runtime_info,
                      Shader::Backend::Bindings binding, size_t permutation, bool initial,
                      std::optional<Shader::StageSpecialization> specialization = {});
+    bool TryLoadCachedProgram(u64 pgm_hash);
+    void WarmUpImpl(const std::function<void(u32 done, u32 total)>& progress, u32 override_threads,
+                    u32* out_loaded = nullptr, u32* out_total = nullptr);
     void PublishShaders(bool wait = false);
     void PublishGraphics(bool wait = false);
     /// GOW3_PREFETCH_PIPELINES: GPU thread, starts the builds the workers requested.
@@ -335,6 +369,7 @@ private:
     /// The cache a compiler worker builds with: its own, or the main one with the store on.
     vk::PipelineCache WorkerPipelineCache() const;
     void SaveDriverPipelineCache(bool force);
+    void SyncDriverPipelineCache();
     bool worker_caches_seeded = false;
     /// gow3: GOW3_PARALLEL_WARMUP: WarmUp builds the cached pipelines on these threads.
     struct WarmupPool;
@@ -354,6 +389,9 @@ private:
     std::vector<Program*> pending_programs;
     /// gow3: exclusive for program/permutation insertions, shared for worker lookups.
     std::shared_mutex programs_mutex;
+    /// gow3 statistics: cache hits/misses from GOW3_PRELOAD_ON_DEMAND_SHADERS.
+    std::atomic<u32> on_demand_shader_hits{0};
+    std::atomic<u32> on_demand_shader_misses{0};
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;

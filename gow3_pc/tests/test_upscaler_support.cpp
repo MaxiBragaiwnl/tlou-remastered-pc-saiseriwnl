@@ -6,6 +6,9 @@
 #include <initializer_list>
 #include <unistd.h>
 #include "gow3_settings.h"
+#include "gow3_graphics.h"
+#include "gow3_pacing.h"
+#include "../gpu/gow3gpu.h"
 
 int main() {
     using namespace Gow3Settings;
@@ -94,6 +97,62 @@ int main() {
     setenv("GOW3_RENDER_RES", "", 1);
     assert(!FixedRenderSession() && !ResolutionNeedsRestart());
     unsetenv("GOW3_RENDER_RES");
+
+    // Frame Generation persistence, env override, and hardware support flag.
+    ConfigureFrameGenSupport(true);
+    assert(s.frame_gen_supported);
+    s.frame_gen = true;
+    Save();
+    s.frame_gen = false;
+    unsetenv("GOW3_FRAME_GEN");
+    Load();
+    assert(s.frame_gen);
+    setenv("GOW3_FRAME_GEN", "0", 1);
+    Load();
+    assert(!s.frame_gen);
+    unsetenv("GOW3_FRAME_GEN");
+
+    // DLSS Frame Generation support flag, backend mode persistence & env override.
+    ConfigureFrameGenSupport(true, false, "requires RTX 40-series");
+    assert(s.frame_gen_supported && s.fsr3_fg_supported && !s.dlss_fg_supported);
+    assert(s.dlss_fg_problem.load() != nullptr);
+    ConfigureFrameGenSupport(true, true, nullptr);
+    assert(s.frame_gen_supported && s.fsr3_fg_supported && s.dlss_fg_supported);
+    assert(s.dlss_fg_problem.load() == nullptr);
+    s.frame_gen_mode = FrameGenDlss;
+    Save();
+    s.frame_gen_mode = FrameGenAuto;
+    unsetenv("GOW3_FRAME_GEN_MODE");
+    Load();
+    assert(s.frame_gen_mode == FrameGenDlss);
+    setenv("GOW3_FRAME_GEN_MODE", "fsr3", 1);
+    Load();
+    assert(s.frame_gen_mode == FrameGenFsr3);
+    unsetenv("GOW3_FRAME_GEN_MODE");
+
+    // Live PC menu changes wake pacing immediately and bump PacingGeneration.
+    int wake_calls = 0;
+    SetPacingWakeup([](void* ctx) noexcept { ++*static_cast<int*>(ctx); }, &wake_calls);
+    const uint64_t g0 = PacingGeneration();
+    const int idx45 = Gow3Graphics::IndexOf(Gow3Graphics::FpsLimits, 45, 0);
+    const int idx90 = Gow3Graphics::IndexOf(Gow3Graphics::FpsLimits, 90, 0);
+    s.fps_limit = 60;
+    s.vsync = false;
+    gow3gpu_pc_setting_set(GOW3_PC_FPS_LIMIT, idx45);
+    assert(s.fps_limit == 45 && PacingGeneration() == g0 + 1 && wake_calls == 1);
+    gow3gpu_pc_setting_set(GOW3_PC_FPS_LIMIT, idx45); // unchanged value does not spurious-wake
+    assert(wake_calls == 1);
+    gow3gpu_pc_setting_set(GOW3_PC_FPS_LIMIT, idx90);
+    assert(s.fps_limit == 90 && wake_calls == 2);
+    gow3gpu_pc_setting_set(GOW3_PC_VSYNC, 1);
+    assert(s.vsync && wake_calls == 3);
+    assert(!Gow3Pacing::FormatEffectiveLimitNote(90, 480, true, false, 60.0, false).empty());
+    assert(!Gow3Pacing::FormatEffectiveLimitNote(60, 480, false, true, 60.0, false).empty());
+    assert(Gow3Pacing::FormatEffectiveLimitNote(55, 480, true, false, 60.0, false).empty());
+    SetPacingWakeup(nullptr, nullptr);
+    NotifyPacingChanged();
+    assert(wake_calls == 3); // detached callback must not be invoked
+
     std::remove(path);
     std::puts("Upscaler support: saved choices and FSR 3.1 fallback PASS");
 }

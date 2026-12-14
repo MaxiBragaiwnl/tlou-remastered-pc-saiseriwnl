@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Creates a GitHub release of ravencaio/tlou-remastered-pc and uploads its packages to it.
+"""Creates a GitHub release of MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl and uploads its packages to it.
 
-  python tools/publish_release.py v0.2.4 <full commit SHA> tools/release-notes/v0.2.4.md \
+  python tools/publish_release.py v0.7.0 <full commit SHA> tools/release-notes/v0.7.0.md \
       dist/TLOU-Remastered-windows.zip [dist/TLOU-Remastered-linux.zip]
 
-  python tools/publish_release.py --add v0.2.4 dist/TLOU-Remastered-linux.zip
+  python tools/publish_release.py --add v0.7.0 dist/TLOU-Remastered-linux.zip
       (uploads a package to a release that already exists)
 
 The token comes from Git's credential manager (`git credential fill`); gh is not needed. The
 commit must already be on GitHub, and it must be the FULL 40-character SHA (a short one gets
 HTTP 422). Each package must carry one of the names in PACKAGES: the launcher's updater
-(launcher/updater.py) looks for its platform's name and that asset's SHA-256 digest. The Linux
-package is normally attached by the "Linux package" workflow (.github/workflows/linux-package.yml)
-once the release is published. See tools/RELEASING.md.
+(launcher/updater.py) looks for its platform's name and that asset's SHA-256 digest. Windows and
+Linux packages can also be built and attached automatically via `.github/workflows/`.
 """
 import json
 import subprocess
@@ -21,7 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-REPO = "ravencaio/tlou-remastered-pc"
+REPO = "MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl"
 # The asset names launcher/updater.py looks for, one per platform.
 PACKAGES = ("TLOU-Remastered-windows.zip", "TLOU-Remastered-linux.zip")
 

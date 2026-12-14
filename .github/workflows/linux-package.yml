@@ -14,12 +14,12 @@ on:
   release:
     types: [published]
   push:
-    branches: [linux-package-test]
+    branches: [main, linux-package-test]
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag (v0.6.0, ...)"
-        required: true
+        required: false
 
 permissions:
   contents: write   # attach the asset to the release
@@ -127,10 +127,11 @@ jobs:
           # gow3_pc/out/lib, and so do Python's modules (but _crypt: libcrypt.so.1, unused).
           pacman -Rdd --noconfirm sdl3 fmt zydis xxhash
           ldd gow3_pc/out/gow3-probe
-          missing=$( { ldd gow3_pc/out/gow3-probe gow3_pc/out/gpu/libgow3gpu.so gow3_pc/out/lib/*.so* \
+          missing=$( { ldd gow3_pc/out/gow3-probe gow3_pc/out/gow3-shader-precompile \
+            gow3_pc/out/libgow3_dlss.so gow3_pc/out/gpu/libgow3gpu.so gow3_pc/out/lib/*.so* \
             python/bin/python3 $(ls python/lib/python3.*/lib-dynload/*.so | grep -v /_crypt); } 2>&1 | grep -B20 'not found' || true)
           if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
-          python/bin/python3 -c "import tkinter, PIL.Image, ssl, sqlite3, ctypes, zlib; print('python modules ok')"
+          python/bin/python3 -c "import tkinter, PIL.Image, ssl, sqlite3, ctypes, zlib; PIL.Image.open('launcher/banner.png').verify(); print('python modules + banner ok')"
           echo "runtime libraries ok"
           SMOKE
           set -o pipefail
@@ -141,7 +142,7 @@ jobs:
 
       - name: Keep a test build as the run's artifact
         # Also after a failed smoke test: the test build can still be tried by hand.
-        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('dist/TLOU-Remastered-linux.zip') != '' }}
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && hashFiles('dist/TLOU-Remastered-linux.zip') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: TLOU-Remastered-linux
@@ -149,7 +150,7 @@ jobs:
           compression-level: 0
 
       - name: Attach to the release
-        if: github.event_name != 'push'
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

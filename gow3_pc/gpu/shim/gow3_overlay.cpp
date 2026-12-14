@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -24,6 +25,7 @@
 #include "gow3_trophies.h"
 #include "core/emulator_settings.h"
 #include "gow3_graphics.h"
+#include "gow3_pacing.h"
 #include "gow3_perf_stats.h"
 
 extern "C" void runtime_restart(void); // src/probe.c: starts run.py again, ends this process
@@ -151,7 +153,8 @@ std::string ShortcutText() {
 std::atomic<bool> loading{false};
 std::atomic<u32> loading_done{0}, loading_total{0};
 std::atomic<u32> background_done{0}, background_total{0};
-bool dirty = false; // settings changed while open: saved on close
+bool dirty = false; // settings changed while open: saved on idle / close
+std::chrono::steady_clock::time_point dirty_at{};
 int requested_tab = -1; // switch on the next frame (L1/R1, Q/E, menu opened)
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
 bool text_entry_active = false;
@@ -281,12 +284,23 @@ float PixelDensity(SDL_WindowID id) {
     return density > 0.0f ? density : 1.0f;
 }
 
+bool IsPacingField(const void* field) noexcept {
+    const auto& s = Gow3Settings::Get();
+    return field == &s.fps_limit || field == &s.vsync || field == &s.vsync_on_mode ||
+           field == &s.vsync_off_mode || field == &s.frame_gen ||
+           field == &s.frame_gen_mode || field == &s.frames_queued;
+}
+
 // Marks the settings dirty when a widget changed them.
 template <typename T>
 void Store(std::atomic<T>& target, T value, bool changed) {
     if (changed) {
-        target = value;
+        const T prev = target.exchange(value);
         dirty = true;
+        dirty_at = std::chrono::steady_clock::now();
+        if (prev != value && IsPacingField(&target)) {
+            Gow3Settings::NotifyPacingChanged();
+        }
     }
 }
 
@@ -394,6 +408,13 @@ std::string OverlayText() {
     sample.fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
     sample.frame_ms = frame_ms_avg;
     sample.upscaler = UpscalerLabel(s.upscaler);
+    if (s.frame_gen && s.frame_gen_active) {
+        const bool dlss_fg = s.frame_gen_backend_active == Gow3Settings::FrameGenDlss;
+        const char* fg_tag = dlss_fg ? "DLSS FG" : "FSR 3.1 FG";
+        sample.upscaler = sample.upscaler.empty() ? fg_tag
+                                                  : sample.upscaler + (dlss_fg ? " + DLSS FG"
+                                                                               : " + FG");
+    }
     return P::Format(sample, items, s.overlay_layout == 0);
 }
 
@@ -478,6 +499,43 @@ void ImageTab() {
             ImGui::EndTable();
         }
     }
+    ImGui::SeparatorText("Frame Generation");
+    if (BeginRows("##frame_gen")) {
+        if (!s.frame_gen_supported) {
+            InfoRow("Frame Generation", "not supported on this GPU");
+        } else {
+            CheckRow("Frame Generation", s.frame_gen,
+                     "Generates an intermediate frame between each rendered frame using NVIDIA DLSS Frame Generation or AMD FSR 3.1 Optical Flow.");
+            static const char* const fg_labels[] = {"Auto (DLSS / FSR 3.1)", "FSR 3.1",
+                                                    "NVIDIA DLSS"};
+            static const int fg_values[] = {Gow3Settings::FrameGenAuto, Gow3Settings::FrameGenFsr3,
+                                            Gow3Settings::FrameGenDlss};
+            ImGui::BeginDisabled(!s.frame_gen);
+            ChoiceRow("Backend", s.frame_gen_mode, fg_labels, fg_values, int(std::size(fg_labels)),
+                      "Auto uses DLSS Frame Generation on RTX 40+ GPUs and falls back to FSR 3.1 elsewhere.");
+            ImGui::EndDisabled();
+            if (!s.dlss_fg_supported && s.dlss_fg_problem.load()) {
+                InfoRow("DLSS Frame Gen", s.dlss_fg_problem.load());
+            }
+            CheckRow("Object motion vectors", s.object_motion,
+                     "Tracks moving characters and objects separately from the camera to prevent ghosting with temporal upscalers and Frame Generation.");
+            if (s.frame_gen) {
+                const char* active_name =
+                    s.frame_gen_backend_active == Gow3Settings::FrameGenDlss ? "DLSS" : "FSR 3.1";
+                char fg_info[96];
+                if (s.frame_gen_real_fps > 0.5f) {
+                    std::snprintf(fg_info, sizeof(fg_info), "%s - %.0f real FPS (%s)", active_name,
+                                  s.frame_gen_real_fps.load(),
+                                  s.frame_gen_active ? "active" : "standby");
+                } else {
+                    std::snprintf(fg_info, sizeof(fg_info), "%s (%s)", active_name,
+                                  s.frame_gen_active ? "active" : "standby");
+                }
+                InfoRow("Status", fg_info);
+            }
+        }
+        ImGui::EndTable();
+    }
     ImGui::SeparatorText("Scaling and sharpening");
     if (BeginRows("##scaling")) {
         CheckRow("Upscale with FSR 1", s.fsr1,
@@ -549,10 +607,12 @@ void PerformanceTab() {
                   "Caps the frame rate, live. 60 is the PS4's; above 120 the game's movement breaks. With VSync, "
                   "a limit at or above the display's refresh rate makes the game follow the display (75 on a 75 Hz "
                   "monitor): the steadiest frame times. 40-55 are for tests.");
-        // At a 60 Hz vblank the game waits for the next vblank: above 60 FPS needs the faster
-        // vblank, which the launcher sets at start when its limit is above 60.
-        if (EmulatorSettings.GetVblankFrequency() <= 60 && (s.fps_limit == 0 || s.fps_limit > 60)) {
-            InfoRow("Effective limit", "60 FPS until the game is started with 120");
+        static const bool fixed_env_limit = std::getenv("GOW3_FPS_LIMIT") != nullptr;
+        const std::string limit_note = Gow3Pacing::FormatEffectiveLimitNote(
+            s.fps_limit, EmulatorSettings.GetVblankFrequency(), s.vsync,
+            s.frame_gen && s.frame_gen_supported, Gow3DisplayRefreshRate(), fixed_env_limit);
+        if (!limit_note.empty()) {
+            InfoRow("Effective limit", limit_note.c_str());
         }
         static const char* const queued_labels[] = {"1 (recommended)", "2 (faster; less tested)", "Unlimited"};
         ChoiceRow("Frames queued", s.frames_queued, queued_labels, G::FramesQueued.data(),
@@ -1461,6 +1521,16 @@ void Menu() {
     ImGui::End();
     if (!keep_open) {
         SetOpen(false);
+    } else if (dirty) {
+        const auto now = std::chrono::steady_clock::now();
+        if (dirty_at.time_since_epoch().count() == 0) {
+            dirty_at = now;
+        } else if (!ImGui::IsAnyItemActive() &&
+                   now - dirty_at >= std::chrono::milliseconds(800)) {
+            dirty = false;
+            dirty_at = {};
+            Gow3Settings::Save();
+        }
     }
 }
 

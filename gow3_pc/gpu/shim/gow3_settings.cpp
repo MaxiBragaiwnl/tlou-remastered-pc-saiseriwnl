@@ -160,6 +160,13 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.reactive = i != 0;
     } else if (key == "object_motion") {
         v.object_motion = i != 0;
+    } else if (key == "frame_gen") {
+        v.frame_gen = i != 0;
+    } else if (key == "frame_gen_mode") {
+        if (value == "auto") v.frame_gen_mode = FrameGenAuto;
+        else if (value == "fsr3") v.frame_gen_mode = FrameGenFsr3;
+        else if (value == "dlss") v.frame_gen_mode = FrameGenDlss;
+        else v.frame_gen_mode = std::clamp(i, 0, FrameGenModeCount - 1);
     } else if (key == "reactive_scale") {
         v.reactive_scale = Clamp(f, 0.0f, 16.0f);
     } else if (key == "reactive_threshold") {
@@ -253,6 +260,9 @@ Values& Get() {
 namespace {
 /// The settings as the game last read or wrote them (see Save).
 KeyValues synced;
+std::mutex g_pacing_wakeup_mutex;
+void (*g_pacing_wakeup)(void*) noexcept = nullptr;
+void* g_pacing_wakeup_ctx = nullptr;
 } // namespace
 
 std::mutex& ControlsMutex() {
@@ -262,6 +272,30 @@ std::mutex& ControlsMutex() {
 
 void ControlsChanged() {
     ++Get().controls_generation;
+}
+
+uint64_t PacingGeneration() noexcept {
+    return Get().pacing_generation.load(std::memory_order_acquire);
+}
+
+void SetPacingWakeup(void (*fn)(void*) noexcept, void* ctx) noexcept {
+    std::scoped_lock lock{g_pacing_wakeup_mutex};
+    g_pacing_wakeup = fn;
+    g_pacing_wakeup_ctx = ctx;
+}
+
+void NotifyPacingChanged() noexcept {
+    Get().pacing_generation.fetch_add(1, std::memory_order_acq_rel);
+    void (*fn)(void*) noexcept = nullptr;
+    void* ctx = nullptr;
+    {
+        std::scoped_lock lock{g_pacing_wakeup_mutex};
+        fn = g_pacing_wakeup;
+        ctx = g_pacing_wakeup_ctx;
+    }
+    if (fn) {
+        fn(ctx);
+    }
 }
 
 const char* PromptsName(int prompts) {
@@ -306,11 +340,20 @@ void Load() {
             if (std::strcmp(env, UpscalerName(u)) == 0) v.upscaler = u;
         }
     }
+    if (const char* env = std::getenv("GOW3_FRAME_GEN_MODE")) {
+        if (std::strcmp(env, "fsr3") == 0 || std::strcmp(env, "1") == 0)
+            v.frame_gen_mode = FrameGenFsr3;
+        else if (std::strcmp(env, "dlss") == 0 || std::strcmp(env, "2") == 0)
+            v.frame_gen_mode = FrameGenDlss;
+        else
+            v.frame_gen_mode = FrameGenAuto;
+    }
     const std::pair<const char*, const char*> env_keys[] = {
         {"GOW3_FSR_SHARPNESS", "sharpness"},        {"GOW3_JITTER", "jitter"},
         {"GOW3_REACTIVE", "reactive"},              {"GOW3_REACTIVE_SCALE", "reactive_scale"},
         {"GOW3_REACTIVE_THRESHOLD", "reactive_threshold"}, {"GOW3_REACTIVE_MAX", "reactive_max"},
         {"GOW3_UPSCALE_PRESET", "preset"},            {"GOW3_OBJECT_MOTION", "object_motion"},
+        {"GOW3_FRAME_GEN", "frame_gen"},
         {"GOW3_ASYNC_SHADERS", "async_shaders"},      {"GOW3_DEFERRED_READBACK", "deferred_readback"},
         {"GOW3_STALE_READBACK", "stale_readback"},     {"GOW3_FSR1", "fsr1"},
         {"GOW3_RCAS", "rcas"},                        {"GOW3_FRAMES_AHEAD", "frames_queued"},
@@ -368,6 +411,21 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
         std::printf("Upscaler: %s unsupported on this GPU; falling back to FSR 3.1 before the first frame\n",
                     UpscalerName(requested));
         v.upscaler = UpscalerFsr3;
+    }
+}
+
+void ConfigureFrameGenSupport(bool fsr3_supported, bool dlssg_supported,
+                              const char* dlssg_problem) {
+    auto& v = Get();
+    v.fsr3_fg_supported = fsr3_supported;
+    v.dlss_fg_supported = dlssg_supported;
+    v.frame_gen_supported = fsr3_supported || dlssg_supported;
+    static std::string kept;
+    kept = dlssg_problem ? dlssg_problem : "";
+    v.dlss_fg_problem = dlssg_supported || kept.empty() ? nullptr : kept.c_str();
+    if (v.frame_gen && v.frame_gen_mode == FrameGenDlss && !dlssg_supported && fsr3_supported) {
+        std::printf("FrameGen: DLSS Frame Generation unavailable (%s); falling back to FSR 3.1\n",
+                    kept.empty() ? "requires RTX 40-series or DLSS-G libraries" : kept.c_str());
     }
 }
 
@@ -490,11 +548,13 @@ KeyValues Current() {
     std::string text;
     Append(text,
                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
-                 "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
+                 "reactive=%d\nobject_motion=%d\nframe_gen=%d\nframe_gen_mode=%s\n"
+                 "reactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
                  "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
                  UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
                  v.sharpness.load(), int(v.jitter.load()), int(v.reactive.load()),
-                 int(v.object_motion.load()),
+                 int(v.object_motion.load()), int(v.frame_gen.load()),
+                 FrameGenModeName(v.frame_gen_mode.load()),
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
                  v.debug_view.load(), int(v.show_fps.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()));
@@ -604,6 +664,11 @@ const char* UpscalerName(int upscaler) {
     static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss",
                                                          "xess"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
+}
+
+const char* FrameGenModeName(int mode) {
+    static constexpr const char* names[FrameGenModeCount] = {"auto", "fsr3", "dlss"};
+    return names[std::clamp(mode, 0, FrameGenModeCount - 1)];
 }
 
 } // namespace Gow3Settings
@@ -788,8 +853,18 @@ extern "C" void gow3gpu_pc_setting_set(int setting, int value) {
     bool controls = false;
     switch (setting) {
     case GOW3_PC_DISPLAY_MODE: s.display_mode = std::clamp(value, 0, G::DisplayModeCount - 1); break;
-    case GOW3_PC_VSYNC: s.vsync = value != 0; break;
-    case GOW3_PC_FPS_LIMIT: s.fps_limit = G::FpsLimits[std::clamp(value, 0, int(G::FpsLimits.size()) - 1)]; break;
+    case GOW3_PC_VSYNC:
+        if (const bool next = value != 0; s.vsync.exchange(next) != next) {
+            Gow3Settings::NotifyPacingChanged();
+        }
+        break;
+    case GOW3_PC_FPS_LIMIT: {
+        const int next = G::FpsLimits[std::clamp(value, 0, int(G::FpsLimits.size()) - 1)];
+        if (s.fps_limit.exchange(next) != next) {
+            Gow3Settings::NotifyPacingChanged();
+        }
+        break;
+    }
     case GOW3_PC_ANTI_ALIASING: {
         int choices[MaxAntiAliasingChoices];
         const int count = AntiAliasingChoices(choices);

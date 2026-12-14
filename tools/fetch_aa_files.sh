@@ -37,39 +37,63 @@ if [[ $want == *dlss* ]]; then
         nvsdk_ngx_standalone_cuda.h nvsdk_ngx_vk.h; do
         fetch "$base/include/$header" "$sdk/include/$header"
     done
-    for file in LICENSE.txt lib/Windows_x86_64/x64/nvsdk_ngx_s.lib lib/Windows_x86_64/rel/nvngx_dlss.dll; do
-        fetch "$base/$file" "$sdk/$file"
-    done
-    # The bridge: MSVC through CMake's Visual Studio generator. Vulkan headers from the MSYS2
-    # CLANG64 tree, copied alone (its C library headers must not reach MSVC).
-    msys=${MSYS2_ROOT:-/c/msys64}
-    msys=${msys%/}  # on GitHub's runner the MSYS2 root is "/": not "//clang64" (a network path)
-    vulkan=downloads/vulkan-include
-    mkdir -p "$vulkan"
-    cp -r "$msys/clang64/include/vulkan" "$msys/clang64/include/vk_video" "$vulkan/"
-    # Visual Studio (any edition with the C++ tools) through its own CMake; the generator follows
-    # its version (17 = 2022, 18 = 2026: GitHub's windows-latest runners move between them).
-    cmake_exe=$(command -v cmake.exe || true)
-    generator="Visual Studio 17 2022"
-    vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-    if [[ -x $vswhere ]]; then
-        vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-             -property installationPath | tr -d '\r')
-        major=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-                -property installationVersion | tr -d '\r' | cut -d. -f1)
-        [[ $major == 18 ]] && generator="Visual Studio 18 2026"
-        if [[ -n $vs && -x "$(cygpath -u "$vs")/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe" ]]; then
-            cmake_exe="$(cygpath -u "$vs")/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+    fetch "$base/LICENSE.txt" "$sdk/LICENSE.txt"
+    case $(uname -s) in
+    MINGW*|MSYS*)
+        for file in lib/Windows_x86_64/x64/nvsdk_ngx_s.lib lib/Windows_x86_64/rel/nvngx_dlss.dll \
+            lib/Windows_x86_64/rel/nvngx_dlssg.dll; do
+            fetch "$base/$file" "$sdk/$file"
+        done
+        # The bridge: MSVC through CMake's Visual Studio generator. Vulkan headers from the MSYS2
+        # CLANG64 tree, copied alone (its C library headers must not reach MSVC).
+        msys=${MSYS2_ROOT:-/c/msys64}
+        msys=${msys%/}  # on GitHub's runner the MSYS2 root is "/": not "//clang64" (a network path)
+        vulkan=downloads/vulkan-include
+        mkdir -p "$vulkan"
+        cp -r "$msys/clang64/include/vulkan" "$msys/clang64/include/vk_video" "$vulkan/"
+        cmake_exe=$(command -v cmake.exe || true)
+        generator="Visual Studio 17 2022"
+        vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+        if [[ -x $vswhere ]]; then
+            vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+                 -property installationPath | tr -d '\r')
+            major=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+                    -property installationVersion | tr -d '\r' | cut -d. -f1)
+            [[ $major == 18 ]] && generator="Visual Studio 18 2026"
+            if [[ -n $vs && -x "$(cygpath -u "$vs")/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe" ]]; then
+                cmake_exe="$(cygpath -u "$vs")/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+            fi
         fi
-    fi
-    [[ -n $cmake_exe && -x $cmake_exe ]] || { echo "No MSVC (Visual Studio Build Tools) found: DLSS bridge not built" >&2; exit 1; }
-    root=$(cygpath -w "$PWD")
-    "$cmake_exe" -S "$root\\gow3_pc\\gpu\\dlss_bridge" -B "$root\\gow3_pc\\out\\dlss-bridge" \
-        -G "$generator" -A x64 -DDLSS_SDK_ROOT="$root\\downloads\\dlss-sdk-$version" \
-        -DVULKAN_INCLUDE="$root\\downloads\\vulkan-include" > /dev/null
-    "$cmake_exe" --build "$root\\gow3_pc\\out\\dlss-bridge" --config Release > /dev/null
-    cp gow3_pc/out/dlss-bridge/Release/gow3_dlss.dll "$sdk/lib/Windows_x86_64/rel/nvngx_dlss.dll" gow3_pc/out/
-    echo "DLSS: gow3_pc/out/gow3_dlss.dll and nvngx_dlss.dll ($version)"
+        [[ -n $cmake_exe && -x $cmake_exe ]] || { echo "No MSVC (Visual Studio Build Tools) found: DLSS bridge not built" >&2; exit 1; }
+        root=$(cygpath -w "$PWD")
+        "$cmake_exe" -S "$root\\gow3_pc\\gpu\\dlss_bridge" -B "$root\\gow3_pc\\out\\dlss-bridge" \
+            -G "$generator" -A x64 -DDLSS_SDK_ROOT="$root\\downloads\\dlss-sdk-$version" \
+            -DVULKAN_INCLUDE="$root\\downloads\\vulkan-include" > /dev/null
+        "$cmake_exe" --build "$root\\gow3_pc\\out\\dlss-bridge" --config Release > /dev/null
+        cp gow3_pc/out/dlss-bridge/Release/gow3_dlss.dll \
+           "$sdk/lib/Windows_x86_64/rel/nvngx_dlss.dll" \
+           "$sdk/lib/Windows_x86_64/rel/nvngx_dlssg.dll" gow3_pc/out/
+        echo "DLSS: gow3_pc/out/gow3_dlss.dll, nvngx_dlss.dll and nvngx_dlssg.dll ($version)"
+        ;;
+    *)
+        for file in lib/Linux_x86_64/libnvsdk_ngx.a \
+            "lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.$version" \
+            "lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.$version"; do
+            fetch "$base/$file" "$sdk/$file"
+        done
+        cmake -S "$PWD/gow3_pc/gpu/dlss_bridge" -B "$PWD/gow3_pc/out/dlss-bridge" \
+            -DCMAKE_BUILD_TYPE=Release -DDLSS_SDK_ROOT="$PWD/$sdk" \
+            -DGOW3_PORTABLE="${GOW3_PORTABLE:-OFF}" > /dev/null
+        cmake --build "$PWD/gow3_pc/out/dlss-bridge" -j > /dev/null
+        mkdir -p gow3_pc/out
+        cp gow3_pc/out/dlss-bridge/libgow3_dlss.so \
+           "$sdk/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.$version" \
+           "$sdk/lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.$version" gow3_pc/out/
+        ln -sfn "libnvidia-ngx-dlss.so.$version" gow3_pc/out/libnvidia-ngx-dlss.so
+        ln -sfn "libnvidia-ngx-dlssg.so.$version" gow3_pc/out/libnvidia-ngx-dlssg.so
+        echo "DLSS: gow3_pc/out/libgow3_dlss.so, libnvidia-ngx-dlss.so.$version and libnvidia-ngx-dlssg.so.$version"
+        ;;
+    esac
 fi
 
 if [[ $want == *xess* ]]; then

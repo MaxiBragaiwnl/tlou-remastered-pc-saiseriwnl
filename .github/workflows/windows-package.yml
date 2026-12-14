@@ -1,0 +1,130 @@
+# Windows build & release package workflow.
+# Builds dist/TLOU-Remastered-windows.zip using MSYS2 CLANG64 + Visual Studio MSVC (for the
+# optional DLSS/DLSS-G bridge gow3_dlss.dll) + official Windows CPython with Tkinter and Pillow.
+name: Windows package
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to attach TLOU-Remastered-windows.zip to"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-package-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+      ASSET: dist/TLOU-Remastered-windows.zip
+    steps:
+      - name: Check out source & submodules
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up Windows CPython + Pillow + iced-x86
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies for package & bytecode cache
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir pillow
+          python -m pip install --no-cache-dir --target gow3_pc/out/pydeps iced-x86
+          py_home=$(python -c "import os, sys; print(os.path.dirname(sys.executable))")
+          echo "PYTHON_HOME=$py_home" >> "$GITHUB_ENV"
+          python -c "import tkinter, PIL; print('Windows CPython ok:', tkinter.TkVersion, PIL.__version__)"
+
+      - name: Set up MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git patch unzip
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-vulkan-memory-allocator
+            mingw-w64-clang-x86_64-glslang
+            mingw-w64-clang-x86_64-sdl3
+            mingw-w64-clang-x86_64-fmt
+            mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-robin-map
+            mingw-w64-clang-x86_64-xxhash
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-zydis
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-cross
+
+      - name: Build Windows runtime & package
+        shell: msys2 {0}
+        env:
+          MSYS2_ROOT: /
+          GOW3_PGO: off
+        run: |
+          set -euo pipefail
+          export PYTHON="$(cygpath -u "$PYTHON_HOME")/python.exe"
+          bash gow3_pc/build.sh
+          bash tools/package_windows.sh --no-build
+
+      - name: Check Windows package contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sys, zipfile
+          sys.path.insert(0, "launcher")
+          import updater
+          with zipfile.ZipFile("dist/TLOU-Remastered-windows.zip") as z:
+              names = set(z.namelist())
+          tops = {n.split("/", 1)[0] + "/" for n in names if "/" in n}
+          prefixes = [""] + (list(tops) if len(tops) == 1 else [])
+          needed = list(updater.REQUIRED) + [
+              "TLOU Launcher.exe", "TLOU Game.exe", "launcher/banner.png",
+              "gow3_pc/out/gow3-probe.exe", "gow3_pc/out/gow3-shader-precompile.exe",
+              "gow3_pc/out/gow3_dlss.dll", "gow3_pc/out/nvngx_dlss.dll",
+              "gow3_pc/out/nvngx_dlssg.dll", "gow3_pc/out/libxess.dll",
+          ]
+          missing = [r for r in needed if not any(p + r in names for p in prefixes)]
+          if missing:
+              sys.exit("missing from Windows zip: " + ", ".join(missing))
+          print(len(names), "files verified in TLOU-Remastered-windows.zip")
+          PY
+          cd dist/TLOU-Remastered-windows
+          ./python/python.exe -c "import tkinter, PIL.Image, sqlite3, ssl; PIL.Image.open('launcher/banner.png').verify(); print('Windows bundled python ok')"
+          PYTHONPATH="$PWD/gow3_pc/out/pydeps" ./python/python.exe -c "import iced_x86; print('iced_x86 ok')"
+
+      - name: Upload Windows build artifact
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && hashFiles('dist/TLOU-Remastered-windows.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: TLOU-Remastered-windows
+          path: ${{ env.ASSET }}
+          compression-level: 0
+
+      - name: Attach Windows package to release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber

@@ -17,9 +17,13 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "common/elf_info.h"
 #include "common/hash.h"
+#include "common/path_util.h"
 #include "common/serdes.h"
 #include "common/scope_exit.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "video_core/blob_pack.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "common/thread.h"
 #include "gow3_overlay.h"
@@ -1033,9 +1037,11 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
                                        std::move(spv));
 }
 
-bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
-                    std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
-                    Shader::StageSpecialization& spec, size_t& perm_idx, u64& binary_hash) {
+bool DecodeRawShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+                         Shader::StageSpecialization& spec, size_t& perm_idx, u64& binary_hash,
+                         bool& has_tail, bool& has_dma_record, bool& has_uniform_record,
+                         u8& eligible, u8& applied, u8& dma_at_compile, u8& lds_bounds,
+                         u8& uniform_barriers, u8& cube_gradients) {
     Serialization::Reader meta{ar};
 
     u32 meta_version{};
@@ -1064,9 +1070,15 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     // gow3 10 Nov 2026: the trailing records (RegisterShaderMeta), in any order; zero padding or
     // anything else ends them.
-    bool has_tail = false, has_dma_record = false, has_uniform_record = false;
-    u8 eligible = 0, applied = 1, dma_at_compile = 0, lds_bounds = 0, uniform_barriers = 0;
-    u8 cube_gradients = 0;
+    has_tail = false;
+    has_dma_record = false;
+    has_uniform_record = false;
+    eligible = 0;
+    applied = 1;
+    dma_at_compile = 0;
+    lds_bounds = 0;
+    uniform_barriers = 0;
+    cube_gradients = 0;
     info.render_size_record = false;
     info.render_size_literals = 0;
     while (ar.Remaining() >= sizeof(u32)) {
@@ -1093,6 +1105,20 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         } else {
             break;
         }
+    }
+    return true;
+}
+
+bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+                    std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
+                    Shader::StageSpecialization& spec, size_t& perm_idx, u64& binary_hash) {
+    bool has_tail = false, has_dma_record = false, has_uniform_record = false;
+    u8 eligible = 0, applied = 1, dma_at_compile = 0, lds_bounds = 0, uniform_barriers = 0;
+    u8 cube_gradients = 0;
+    if (!DecodeRawShaderMeta(ar, info, spec, perm_idx, binary_hash, has_tail, has_dma_record,
+                             has_uniform_record, eligible, applied, dma_at_compile, lds_bounds,
+                             uniform_barriers, cube_gradients)) {
+        return false;
     }
     // gow3 28 Nov 2026: a fragment shader reading a cube map translated with the cube gradients
     // the other way (or before them: no record) compiles again.
@@ -1203,16 +1229,16 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
         // The slot stays null until WarmUp moves the built pipeline in (the map may rehash).
         warmup_pool->Push([this, key = compute_key, info = sel.infos[0], module = sel.modules[0],
                            sdata]() mutable {
-            auto pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap,
-                                                              profile, *pipeline_cache, key, *info,
-                                                              module, sdata, true);
+            auto pipeline = std::make_unique<ComputePipeline>(
+                instance, scheduler, desc_heap, profile, StoredPipelineCache(), key, *info, module,
+                sdata, true);
             std::scoped_lock lock{warmup_results_mutex};
             warmup_compute.emplace_back(key, std::move(pipeline));
             return true;
         });
     } else {
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
-                                                       *pipeline_cache, compute_key,
+                                                       StoredPipelineCache(), compute_key,
                                                        *sel.infos[0], sel.modules[0], sdata, true);
     }
 
@@ -1430,6 +1456,11 @@ bool PipelineCache::CheckCacheProfile() {
 }
 
 void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
+    WarmUpImpl(progress, 0);
+}
+
+void PipelineCache::WarmUpImpl(const std::function<void(u32, u32)>& progress, u32 override_threads,
+                               u32* out_loaded, u32* out_total) {
     if (!CheckCacheProfile()) {
         return;
     }
@@ -1440,7 +1471,7 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
     const u32 expected =
         u32(Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey));
     const auto started = std::chrono::steady_clock::now();
-    const u32 warmup_threads = WarmupPool::Threads();
+    const u32 warmup_threads = override_threads ? override_threads : WarmupPool::Threads();
     std::unique_ptr<WarmupPool> pool;
     if (warmup_threads) {
         pool = std::make_unique<WarmupPool>(warmup_threads);
@@ -1522,8 +1553,294 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
     }
+    if (out_loaded) {
+        *out_loaded = num_pipelines;
+    }
+    if (out_total) {
+        *out_total = num_total_pipelines;
+    }
 
     Storage::DataBase::Instance().FinishPreload();
+}
+
+bool PipelineCache::TryLoadCachedProgram(u64 pgm_hash) {
+    auto& db = Storage::DataBase::Instance();
+    if (!db.IsOpened() || !db.ConcurrentReads() || IsCrowdedShader(pgm_hash)) {
+        return false;
+    }
+    std::unique_ptr<Program> program;
+    for (size_t perm_idx = 0; perm_idx < Program::MaxPermutations; ++perm_idx) {
+        const u64 perm_hash = HashCombine(pgm_hash, perm_idx);
+        const auto meta_name = fmt::format("{:#018x}", perm_hash);
+        if (!db.Exists(Storage::BlobType::ShaderMeta, meta_name)) {
+            break;
+        }
+        std::vector<u8> meta_blob;
+        db.Load(Storage::BlobType::ShaderMeta, meta_name, meta_blob);
+        if (meta_blob.empty()) {
+            break;
+        }
+        auto stage_info = std::make_unique<Shader::Info>();
+        Shader::StageSpecialization spec{};
+        spec.info = stage_info.get();
+        std::optional<Shader::Gcn::FetchShaderData> fetch_unused;
+        size_t file_perm_idx{};
+        u64 binary_hash{};
+        bool meta_ok = false;
+        try {
+            Serialization::Archive ar{std::move(meta_blob)};
+            meta_ok = LoadShaderMeta(ar, *stage_info, fetch_unused, spec, file_perm_idx,
+                                     binary_hash);
+        } catch (const std::exception&) {
+            meta_ok = false;
+        }
+        if (!meta_ok || file_perm_idx != perm_idx || stage_info->pgm_hash != pgm_hash) {
+            break;
+        }
+        std::vector<u32> spv;
+        db.Load(Storage::BlobType::ShaderBinary,
+                Serialization::ShaderBinaryName(pgm_hash, perm_idx), spv);
+        if (spv.empty() || !BinaryMatchesMeta(spv, binary_hash, pgm_hash, perm_idx) ||
+            StaleRenderSize(*stage_info, spv)) {
+            break;
+        }
+        const vk::ShaderModule module = CompileSPV(VolumetricLight::ModuleCode(*stage_info, spv),
+                                                   instance.GetDevice());
+        if (!program) {
+            program = std::make_unique<Program>();
+            program->info = *stage_info;
+            program->info_template = std::make_unique<Shader::Info>(program->info);
+        }
+        spec.info = &program->info;
+        program->InsertPermut(module, std::move(spec), perm_idx);
+    }
+    if (!program || program->modules.empty()) {
+        on_demand_shader_misses.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    std::unique_lock lk{programs_mutex};
+    if (program_cache.try_emplace(pgm_hash, std::move(program)).second) {
+        on_demand_shader_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+namespace {
+Shader::Gcn::FetchShaderSnapshot MakeOfflineFetchSnapshot(const Shader::Info& info,
+                                                          const Shader::StageSpecialization& spec) {
+    Shader::Gcn::FetchShaderSnapshot snap;
+    snap.info = &info;
+    snap.fetch = spec.fetch_shader_data;
+    if (snap.fetch) {
+        snap.buffers.resize(snap.fetch->attributes.size());
+        for (size_t i = 0; i < snap.fetch->attributes.size(); ++i) {
+            AmdGpu::Buffer buf = AmdGpu::Buffer::Null();
+            buf.num_records = 1;
+            buf.data_format = static_cast<u32>(AmdGpu::DataFormat::Format32_32_32_32);
+            if (i < spec.vs_attribs.size()) {
+                const auto& attr = spec.vs_attribs[i];
+                switch (attr.num_class) {
+                case AmdGpu::NumberClass::Sint:
+                    buf.num_format = static_cast<u32>(AmdGpu::NumberFormat::Sint);
+                    break;
+                case AmdGpu::NumberClass::Uint:
+                    buf.num_format = static_cast<u32>(AmdGpu::NumberFormat::Uint);
+                    break;
+                default:
+                    buf.num_format = static_cast<u32>(AmdGpu::NumberFormat::Float);
+                    break;
+                }
+                buf.dst_sel_x = static_cast<u32>(attr.dst_select.r);
+                buf.dst_sel_y = static_cast<u32>(attr.dst_select.g);
+                buf.dst_sel_z = static_cast<u32>(attr.dst_select.b);
+                buf.dst_sel_w = static_cast<u32>(attr.dst_select.a);
+            } else {
+                buf.num_format = static_cast<u32>(AmdGpu::NumberFormat::Float);
+            }
+            snap.buffers[i] = buf;
+        }
+    }
+    return snap;
+}
+} // namespace
+
+void PipelineCache::ConfigureHeadlessCache(const std::filesystem::path& cache_root,
+                                           const std::string& serial) {
+    std::error_code ec;
+    std::filesystem::create_directories(cache_root / serial, ec);
+    Common::ElfInfo::Instance().SetHeadlessSerial(serial);
+    Common::FS::SetUserPath(Common::FS::PathType::CacheDir, cache_root);
+}
+
+PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWarmOptions& opt) {
+    OfflineWarmStats stats{};
+    auto& db = Storage::DataBase::Instance();
+    db.Open();
+    if (!db.IsOpened()) {
+        return stats;
+    }
+
+    std::vector<u8> profile_data;
+    db.Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
+    bool profile_changed = profile_data.size() != sizeof(Shader::Profile);
+    if (!profile_changed) {
+        Shader::Profile stored{};
+        std::memcpy(&stored, profile_data.data(), sizeof(stored));
+        profile_changed = stored != profile;
+    }
+
+    if ((profile_changed && opt.migrate_profile) || opt.retranslate_stale) {
+        std::vector<std::string> meta_names;
+        db.ForEachBlobName(Storage::BlobType::ShaderMeta,
+                           [&](const std::string& name) { meta_names.push_back(name); });
+        Shader::Pools offline_pools;
+        for (const auto& name : meta_names) {
+            ++stats.metas_scanned;
+            std::vector<u8> meta_blob;
+            db.Load(Storage::BlobType::ShaderMeta, name, meta_blob);
+            if (meta_blob.empty()) {
+                ++stats.retranslate_failed;
+                continue;
+            }
+            Shader::Info raw_info{};
+            Shader::StageSpecialization raw_spec{};
+            raw_spec.info = &raw_info;
+            size_t perm_idx{};
+            u64 binary_hash{};
+            bool has_tail = false, has_dma = false, has_uniform = false;
+            u8 eligible = 0, applied = 1, dma_compile = 0, lds_bounds = 0, uniform_barriers = 0;
+            u8 cube_gradients = 0;
+            bool parsed = false;
+            try {
+                Serialization::Archive ar{std::move(meta_blob)};
+                parsed = DecodeRawShaderMeta(ar, raw_info, raw_spec, perm_idx, binary_hash,
+                                             has_tail, has_dma, has_uniform, eligible, applied,
+                                             dma_compile, lds_bounds, uniform_barriers,
+                                             cube_gradients);
+            } catch (const std::exception&) {
+                parsed = false;
+            }
+            if (!parsed) {
+                ++stats.retranslate_failed;
+                continue;
+            }
+            std::vector<u32> cur_spv;
+            db.Load(Storage::BlobType::ShaderBinary,
+                    Serialization::ShaderBinaryName(raw_info.pgm_hash, perm_idx), cur_spv);
+            const bool spv_ok =
+                !cur_spv.empty() &&
+                (binary_hash == 0 ||
+                 XXH3_64bits(cur_spv.data(), cur_spv.size() * sizeof(u32)) == binary_hash);
+            const bool stale_size = spv_ok && StaleRenderSize(raw_info, cur_spv);
+            const bool stale_flags =
+                (raw_info.sw_stage == Shader::SwStage::Compute &&
+                 ((lds_bounds != 0) != Shader::Optimization::SharedMemoryBounds(raw_info.pgm_hash) ||
+                  !has_uniform ||
+                  (uniform_barriers != 0) != Shader::Optimization::UniformBarriersOn())) ||
+                (Serialization::ReadsCubeMap(raw_info, raw_spec) &&
+                 cube_gradients != Serialization::CubeGradientsRecord());
+            if (!profile_changed && spv_ok && !stale_size && !stale_flags) {
+                continue;
+            }
+            const auto gcn_code =
+                opt.lookup_gcn ? opt.lookup_gcn(raw_info.pgm_hash, raw_info.hw_stage)
+                               : std::span<const u32>{};
+            if (gcn_code.empty() || raw_spec.runtime_info.hw.vs.motion_vectors) {
+                ++stats.retranslate_skipped;
+                continue;
+            }
+            std::array<u32, Shader::ShaderParams::NumShaderUserData> ud_copy{};
+            const size_t copy_dw = std::min(ud_copy.size(), raw_info.flattened_ud_buf.size());
+            std::copy_n(raw_info.flattened_ud_buf.data(), copy_dw, ud_copy.data());
+            Shader::ShaderParams params{
+                .user_data = ud_copy,
+                .code = gcn_code,
+                .hash = raw_info.pgm_hash,
+            };
+            Shader::Info work_info{raw_info.hw_stage, raw_info.sw_stage, params};
+            work_info.offline_flatbuf = true;
+            work_info.flattened_ud_buf = raw_info.flattened_ud_buf;
+            work_info.pgm_base = raw_info.pgm_base;
+            if (raw_info.has_fetch_shader && !raw_spec.fetch_shader_data) {
+                ++stats.retranslate_skipped;
+                continue;
+            }
+            std::optional<Shader::Gcn::FetchShaderSnapshot> snap;
+            std::optional<Shader::Gcn::ScopedFetchShaderSnapshot> snap_scope;
+            if (raw_info.has_fetch_shader && raw_spec.fetch_shader_data) {
+                snap.emplace(MakeOfflineFetchSnapshot(work_info, raw_spec));
+                snap_scope.emplace(*snap);
+            }
+            Shader::RuntimeInfo rt = raw_spec.runtime_info;
+            Shader::Backend::Bindings binding = raw_spec.start;
+            Shader::Backend::Bindings start_binding = raw_spec.start;
+            offline_pools.ReleaseContents();
+            const auto ir =
+                Shader::TranslateProgram(gcn_code, offline_pools, work_info, rt, profile);
+            if (work_info.translation_failed ||
+                (has_tail || !raw_spec.buffers.empty() || !raw_spec.images.empty()) &&
+                    (work_info.buffers.size() != raw_info.buffers.size() ||
+                     work_info.images.size() != raw_info.images.size() ||
+                     work_info.samplers.size() != raw_info.samplers.size())) {
+                ++stats.retranslate_failed;
+                continue;
+            }
+            auto new_spv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt, ir, binding);
+            Shader::StageSpecialization new_spec{work_info, rt, profile, start_binding};
+            const u64 perm_hash = HashCombine(work_info.pgm_hash, perm_idx);
+            RegisterShaderBinary(std::move(new_spv), work_info.pgm_hash, perm_idx);
+            RegisterShaderMeta(work_info, new_spec.fetch_shader_data, new_spec, perm_hash,
+                               perm_idx);
+            ++stats.retranslated;
+        }
+    }
+
+    if (profile_changed) {
+        std::vector<u8> new_prof(sizeof(profile));
+        std::memcpy(new_prof.data(), &profile, sizeof(profile));
+        db.Save(Storage::BlobType::ShaderProfile, "profile", std::move(new_prof));
+        stats.profile_updated = true;
+    }
+    db.Flush(std::chrono::seconds(120));
+
+    std::vector<std::string> key_priority;
+    if (opt.pack_blobs) {
+        for (const auto& name : ReadWarmupOrder()) {
+            key_priority.push_back(name + ".key");
+        }
+    }
+
+    if (opt.warm_pipelines) {
+        const u32 default_threads =
+            std::clamp(std::max(1u, std::thread::hardware_concurrency()), 1u, 6u);
+        u32 loaded = 0, total = 0;
+        WarmUpImpl({}, opt.threads ? opt.threads : default_threads, &loaded, &total);
+        stats.pipelines_warmed = loaded;
+        stats.pipelines_total = total;
+        SyncDriverPipelineCache();
+        stats.driver_cache_bytes = driver_cache_saved_size.load();
+    }
+
+    db.Flush(std::chrono::seconds(120));
+    db.Close();
+
+    if (opt.pack_blobs && !EmulatorSettings.IsPipelineCacheArchived()) {
+        const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+                               std::string{Common::ElfInfo::Instance().GameSerial()};
+        const auto s_res = Storage::BlobPack::PackDirectory(
+            cache_dir, "shaders.pack",
+            [](std::string_view file) {
+                return file.ends_with(".meta") || file.ends_with(".spv") || file.ends_with(".key");
+            },
+            key_priority);
+        stats.shaders_packed = s_res.entries;
+        const auto b_res = Storage::BlobPack::PackDirectory(
+            cache_dir / "pipeline-binaries", "binaries.pack",
+            [](std::string_view file) { return file.ends_with(".bin"); });
+        stats.binaries_packed = b_res.entries;
+    }
+    return stats;
 }
 
 void PipelineCache::StartOnDemand() {

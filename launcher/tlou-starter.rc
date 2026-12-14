@@ -37,7 +37,7 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "tlou-remastered-pc (github.com/ravencaio/tlou-remastered-pc)"
+            VALUE "CompanyName", "SaiSeriwnl Fork · tlou-remastered-pc (upstream: ravencaio/tlou-remastered-pc)"
             VALUE "FileDescription", TLOU_DESCRIPTION
             VALUE "FileVersion", TLOU_VERSION_STR
             VALUE "InternalName", TLOU_FILE_NAME

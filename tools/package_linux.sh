@@ -40,13 +40,34 @@ rm -rf -- dist/stage
 mkdir -p "$stage/gow3_pc/out/gpu" "$stage/gow3_pc/out/pydeps" "$stage/gow3_pc/scripts" "$stage/tools" \
     "$stage/launcher" downloads
 
-# The runtime and the GPU library without debug information. The build's rpath also names this
-# checkout's out/gpu: the package keeps only $ORIGIN/gpu.
+# The runtime, helpers and GPU library without debug information. The build's rpath also names
+# this checkout's out/gpu: the package keeps only $ORIGIN/gpu.
 strip --strip-debug -o "$stage/gow3_pc/out/gow3-probe" gow3_pc/out/gow3-probe
 strip --strip-debug -o "$stage/gow3_pc/out/gpu/libgow3gpu.so" gow3_pc/out/gpu/libgow3gpu.so
 patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/gpu' "$stage/gow3_pc/out/gow3-probe"
 patchelf --set-rpath '$ORIGIN/../lib' "$stage/gow3_pc/out/gpu/libgow3gpu.so"
 chmod 755 "$stage/gow3_pc/out/gow3-probe"
+if [[ -f gow3_pc/out/gow3-shader-precompile ]]; then
+    strip --strip-debug -o "$stage/gow3_pc/out/gow3-shader-precompile" gow3_pc/out/gow3-shader-precompile
+    patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/gpu' "$stage/gow3_pc/out/gow3-shader-precompile"
+    chmod 755 "$stage/gow3_pc/out/gow3-shader-precompile"
+fi
+if [[ -f gow3_pc/out/gow3-gpu-capabilities ]]; then
+    strip --strip-debug -o "$stage/gow3_pc/out/gow3-gpu-capabilities" gow3_pc/out/gow3-gpu-capabilities
+    patchelf --set-rpath '$ORIGIN/lib' "$stage/gow3_pc/out/gow3-gpu-capabilities"
+    chmod 755 "$stage/gow3_pc/out/gow3-gpu-capabilities"
+fi
+
+# NVIDIA DLSS SR + DLSS-G bridge & runtime (loaded on NVIDIA RTX systems when present).
+GOW3_PORTABLE=ON bash tools/fetch_aa_files.sh dlss
+dlss_version=$(sed -n 's/^    version=//p' tools/fetch_aa_files.sh | head -1)
+strip --strip-debug -o "$stage/gow3_pc/out/libgow3_dlss.so" gow3_pc/out/libgow3_dlss.so
+patchelf --set-rpath '$ORIGIN:$ORIGIN/lib' "$stage/gow3_pc/out/libgow3_dlss.so"
+cp "gow3_pc/out/libnvidia-ngx-dlss.so.$dlss_version" \
+   "gow3_pc/out/libnvidia-ngx-dlssg.so.$dlss_version" "$stage/gow3_pc/out/"
+chmod 644 "$stage/gow3_pc/out/libgow3_dlss.so" \
+          "$stage/gow3_pc/out/libnvidia-ngx-dlss.so.$dlss_version" \
+          "$stage/gow3_pc/out/libnvidia-ngx-dlssg.so.$dlss_version"
 
 # Libraries that ship in gow3_pc/out/lib: every one the runtime loads (FFmpeg, SDL3, Zydis,
 # xxHash, ...) except those that must be the system's own: glibc, the Vulkan loader, X11/xcb,
@@ -63,7 +84,9 @@ build_dirs=
 for module in libavcodec sdl3; do
     build_dirs+=$(pkg-config --variable=libdir "$module" 2>/dev/null || true):
 done
-for elf in "$stage/gow3_pc/out/gow3-probe" "$stage/gow3_pc/out/gpu/libgow3gpu.so"; do
+for elf in "$stage/gow3_pc/out/gow3-probe" "$stage/gow3_pc/out/gpu/libgow3gpu.so" \
+    "$stage/gow3_pc/out/gow3-shader-precompile"; do
+    [[ -f $elf ]] || continue
     LD_LIBRARY_PATH=$build_dirs${LD_LIBRARY_PATH:-} ldd "$elf" | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}'
 done | sort -u | while read -r soname path; do
     soname=${soname##*/}   # the loader is listed by path: /lib64/ld-linux-x86-64.so.2
@@ -143,8 +166,8 @@ find "$stage/python" "$stage/gow3_pc/out/pydeps" -name __pycache__ -type d -prun
 find "$stage/python/bin" -maxdepth 1 \( -name 'pip*' -o -name 'idle*' -o -name 'pydoc*' -o -name '2to3*' \) -delete
 
 cp gow3_pc/scripts/*.py "$stage/gow3_pc/scripts/"
-cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py "$stage/tools/"
-cp launcher/tlou_launcher.pyw launcher/updater.py "$stage/launcher/"
+cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py tools/precompile_shaders.py tools/audit_shaders.py tools/tlou_find_shader.py "$stage/tools/"
+cp launcher/tlou_launcher.pyw launcher/updater.py launcher/banner.png "$stage/launcher/"
 
 # The starters: the package's Python on the launcher and on run_game.py (TLOU Game.exe's job).
 cat > "$stage/TLOU-Launcher" <<'EOF'
@@ -179,6 +202,9 @@ for dir in gow3_pc/gpu/third_party/* gow3_pc/third_party/*; do
         cp "$file" "$licenses/$(basename -- "$dir")/"
     done
 done
+mkdir -p "$licenses/nvidia-dlss" "$licenses/gow3-dlss-bridge"
+cp "downloads/dlss-sdk-$dlss_version/LICENSE.txt" "$licenses/nvidia-dlss/LICENSE.txt"
+cp gow3_pc/gpu/dlss_bridge/LICENSE.txt "$licenses/gow3-dlss-bridge/LICENSE.txt"
 cp "$lib/LICENSE.txt" "$licenses/python/LICENSE.txt"
 # The shipped libraries' licenses: Arch's package of each (/usr/share/licenses), FFmpeg's from
 # tools/build_ffmpeg_min.sh's prefix.

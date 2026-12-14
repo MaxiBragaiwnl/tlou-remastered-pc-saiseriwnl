@@ -150,6 +150,9 @@ public:
         return block_shift;
     }
 
+    /// Computes the sparse block shift for `instance` without instantiating the buffer cache.
+    static u32 QuerySparsePageShift(const Vulkan::Instance& instance);
+
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
     /// gow3 26 Oct 2026 diagnostics (GOW3_FAULT_TIMES=1): how this thread's last write fault

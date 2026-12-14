@@ -207,6 +207,26 @@ void TestDriverStore(const fs::path& dir) {
            DriverPipelineCacheScope(true) == DriverCacheScope::Compute);
 }
 
+void TestPackDirectory(const fs::path& root) {
+    const auto dir = root / "pack-dir";
+    fs::create_directories(dir);
+    for (int i = 0; i < 40; ++i) {
+        std::ofstream f(dir / (std::to_string(i) + ".spv"), std::ios::binary);
+        f << "spv-payload-" << i;
+    }
+    const auto filter = [](std::string_view n) { return n.ends_with(".spv"); };
+    const auto res = BlobPack::PackDirectory(dir, "shaders.pack", filter, {"39.spv", "0.spv"});
+    assert(res.built && res.entries == 40 && res.bytes > 0);
+    assert(fs::exists(dir / "shaders.pack"));
+    assert(!fs::exists(dir / "shaders.pack.build.tmp"));
+
+    BlobPack pack(dir, "shaders.pack", filter);
+    std::vector<uint8_t> out;
+    assert(pack.Read("39.spv", out));
+    assert(std::string(out.begin(), out.end()) == "spv-payload-39");
+    assert(pack.Hits() == 1 && pack.Misses() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +240,7 @@ int main() {
     fs::create_directories(dir);
     TestPack(dir);
     TestDriverStore(dir);
+    TestPackDirectory(dir);
     fs::remove_all(dir);
     std::puts("blob pack test: ok");
     return 0;

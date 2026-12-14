@@ -32,11 +32,11 @@ MINGW*|MSYS*)
         -DGOW3_PGO_DIR="$(cygpath -m "$PWD/pgo")" -DGOW3_LTO="$lto" \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ >/dev/null
     echo "GPU library and loader: PGO $pgo, LTO $lto"
-    if ! ninja -C out/gpu gow3-probe gow3-gpu-capabilities > out/gpu-build.log 2>&1; then
+    if ! ninja -C out/gpu gow3-probe gow3-gpu-capabilities gow3-shader-precompile > out/gpu-build.log 2>&1; then
         grep -v '^\[' out/gpu-build.log | tail -40 >&2
         echo 'Build failed (full log: out/gpu-build.log)' >&2; exit 1
     fi
-    cp out/gpu/gow3-probe.exe out/gpu/gow3-gpu-capabilities.exe out/
+    cp out/gpu/gow3-probe.exe out/gpu/gow3-gpu-capabilities.exe out/gpu/gow3-shader-precompile.exe out/
     echo "Built $PWD/out/gow3-probe.exe"
     # The launcher's starter (with the player's own picture as its icon, launcher/assets) and the
     # game without the launcher's window: the launcher's saved settings, read by run_game.py.
@@ -84,14 +84,21 @@ for patch in gpu/patches/fsr-vulkan/*.patch; do
     fi
 done
 # GOW3_PORTABLE=ON (tools/package_linux.sh): the C++ runtime and fmt built into libgow3gpu.so.
+native_flags=()
+if [[ ${GOW3_NATIVE_ARCH:-OFF} == ON ]]; then
+    native_flags=(-march=native -mtune=native)
+fi
 cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_PGO="$pgo" \
-    -DGOW3_LTO="${GOW3_LTO:-ON}" -DGOW3_PGO_DIR="$PWD/pgo" -DGOW3_PORTABLE="${GOW3_PORTABLE:-OFF}" >/dev/null
-echo "GPU library: PGO $pgo, LTO ${GOW3_LTO:-ON}"
+    -DGOW3_LTO="${GOW3_LTO:-ON}" -DGOW3_PGO_DIR="$PWD/pgo" -DGOW3_PORTABLE="${GOW3_PORTABLE:-OFF}" \
+    -DGOW3_NATIVE_ARCH="${GOW3_NATIVE_ARCH:-OFF}" >/dev/null
+echo "GPU library: PGO $pgo, LTO ${GOW3_LTO:-ON}, native ${GOW3_NATIVE_ARCH:-OFF}"
 # A failed GPU build must stop here: an older libgow3gpu.so would otherwise be used silently.
-if ! ninja -C out/gpu gow3gpu > out/gpu-build.log 2>&1; then
+if ! ninja ${GOW3_NINJA_JOBS:+-j"$GOW3_NINJA_JOBS"} -C out/gpu gow3gpu gow3-shader-precompile > out/gpu-build.log 2>&1; then
     grep -v '^\[' out/gpu-build.log | tail -40 >&2
     echo 'GPU library build failed (full log: out/gpu-build.log)' >&2; exit 1
 fi
+cp out/gpu/gow3-shader-precompile out/gow3-shader-precompile
+echo "Built $PWD/out/gow3-shader-precompile"
 # $ORIGIN/gpu: packaged copies keep the library next to the binary without patching it.
 gpu=(-Lout/gpu -lgow3gpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu" -rdynamic)
 runtime=(src/runtime*.c)
@@ -102,7 +109,7 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
     for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/cpu_check.c src/red_zone.c src/vulkan_smoke.c out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/gow3-probe
+"$CC" -std=c11 -O2 "${native_flags[@]}" -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/cpu_check.c src/red_zone.c src/vulkan_smoke.c out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/gow3-probe
 echo "Built $PWD/out/gow3-probe"
 # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror tools/gpu_capabilities.c "${libraries[@]}" -o out/gow3-gpu-capabilities

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "video_core/renderer_vulkan/dlssg_camera_math.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/texture_cache/image.h"
@@ -84,6 +85,17 @@ public:
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;
+    /// World-space camera basis vectors (position, up, right, forward) for frame generation.
+    struct Basis {
+        std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> up{0.0f, 1.0f, 0.0f};
+        std::array<float, 3> right{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> forward{0.0f, 0.0f, 1.0f};
+    };
+    [[nodiscard]] Basis CameraBasis() const noexcept;
+    /// Row-major clip/projection matrices for DLSS Frame Generation.
+    [[nodiscard]] DlssgMath::Matrices ComputeDlssgMatrices(float aspect_ratio,
+                                                           float far_plane = 3000.0f) const noexcept;
     // Current projection, previous projection, and row Z of previous-view * inverse-view.
     [[nodiscard]] std::array<std::array<float, 4>, 3> TaaDepthParameters() const noexcept;
 
@@ -101,6 +113,9 @@ public:
     /// The pass copying the finished frame (`frame`, the last target drawn) to the display: the
     /// frame's depth and camera are complete. Records the debug overlay, starts a new frame.
     void OnDisplayPass(VideoCore::ImageId frame);
+
+    /// True when the velocity pass jumped to a new camera cut or resumed after non-velocity frames.
+    bool ConsumeVelocityCut() noexcept;
 
 private:
     struct Camera {
@@ -137,6 +152,8 @@ private:
     bool view_clip_layout = false;
     /// The velocity pass's camera this frame: view position from depth and uv, and the 3x4
     /// view to previous clip (x, y, w rows).
+    bool previous_velocity_valid = false;
+    bool velocity_cut = false;
     struct VelocityCamera {
         std::array<float, 12> to_previous_clip{};
         std::array<float, 4> uv_to_view{}; ///< view x = z (a u + c), view y = z (b v + d)

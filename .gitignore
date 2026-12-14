@@ -13,3 +13,4 @@
 /launcher/assets/
 __pycache__/
 *.pyc
+/downloads/

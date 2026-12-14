@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "The Last of Us Remastered",
-  "repo": "ravencaio/tlou-remastered-pc",
+  "name": "The Last of Us Remastered (Fork by SaiSeriwnl)",
+  "repo": "MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl",
   "inputs": [
     {
       "id": "game",
@@ -122,7 +122,7 @@
     {
       "id": "upscaler",
       "label": "Upscaling",
-      "help": "Draws the scene smaller and scales it to the screen. DLSS needs an NVIDIA RTX card; XeSS and DLSS ship in the Windows package only.",
+      "help": "Draws the scene smaller and scales it to the screen. DLSS needs an NVIDIA RTX GPU; XeSS ships in the Windows package.",
       "group": "Image Quality",
       "choices": [
         { "label": "Off", "set": { "upscaler": "off" } },

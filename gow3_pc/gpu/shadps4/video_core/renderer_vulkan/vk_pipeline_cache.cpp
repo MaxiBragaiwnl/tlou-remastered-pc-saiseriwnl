@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/ui_composition.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_volumetric_light.h"
 
@@ -402,7 +403,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
-    sel.regs = &liverpool->regs;
+    sel.regs = liverpool ? &liverpool->regs : nullptr;
     // gow3 11 Nov 2026: shaders compiled with lanes on this GPU (lane_coarsening.cpp).
     Shader::Optimization::SetLaneCoarseningGpu(instance.GetVendorID(), instance.GetDeviceID());
     const auto& vk12_props = instance.GetVk12Properties();
@@ -688,6 +689,13 @@ void PipelineCache::SaveDriverPipelineCache(bool force) {
             std::fflush(stdout);
         }
     });
+}
+
+void PipelineCache::SyncDriverPipelineCache() {
+    SaveDriverPipelineCache(true);
+    if (driver_cache_saving.valid()) {
+        driver_cache_saving.wait();
+    }
 }
 
 void SaveDriverPipelineCacheOnExit(unsigned timeout_ms) {
@@ -1058,6 +1066,11 @@ void PipelineCache::ReportCompilerStats() {
                         "the draw (%.1f ms); the GPU thread compiled %u with a prepared key, %u "
                         "without; %u failed\n",
                         p[0], p[1], p[2], p[3], prefetch_wait_ns.exchange(0) / 1e6, p[4], p[5], p[6]);
+        }
+        const u32 od_hits = on_demand_shader_hits.exchange(0, std::memory_order_relaxed);
+        const u32 od_misses = on_demand_shader_misses.exchange(0, std::memory_order_relaxed);
+        if (od_hits || od_misses) {
+            std::printf("On-demand shader cache (5 s): %u hits, %u misses\n", od_hits, od_misses);
         }
     }
 }
@@ -1866,10 +1879,15 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
         }
         // G-buffer passes that draw one target with the scene depth and write the
-        // stencil (characters set bit 1); the rasterizer picks the character draws.
-        const bool stencil_gbuffer = Shader::MotionVectors::stencil_gate && bound >= 1 &&
-                                       regs.depth_control.stencil_enable &&
-                                       regs.depth_control.depth_write_enable;
+        // stencil (characters set bit 1), or TLOU's equal-depth prepass G-buffer (2+ color targets).
+        const bool prepass_gbuffer = bound >= 2 && regs.depth_control.depth_enable &&
+                                     !regs.depth_control.depth_write_enable &&
+                                     regs.depth_control.depth_func == AmdGpu::CompareFunc::Equal;
+        const bool stencil_gbuffer =
+            Shader::MotionVectors::stencil_gate &&
+            ((bound >= 1 && regs.depth_control.stencil_enable &&
+              regs.depth_control.depth_write_enable) ||
+             prepass_gbuffer);
         motion_possible = Shader::MotionVectors::positions_address != 0 &&
                           (bound >= 5 || stencil_gbuffer) &&
                           !regs.color_buffers[Shader::MotionVectors::Output] &&
@@ -1900,6 +1918,29 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
         return false;
+    }
+    const auto* vs = sel.infos[u32(Shader::SwStage::Vertex)];
+    const auto* ps = sel.infos[u32(Shader::SwStage::Fragment)];
+    const bool pre_ui_overlay =
+        Shader::PreCompositeUi::enabled && !skip_cb_binding && key.mrt_mask == 1u && !db_enabled &&
+        !regs.depth_control.depth_enable &&
+        key.color_buffers[0].data_format == AmdGpu::DataFormat::Format10_11_11 &&
+        key.color_buffers[0].num_format == AmdGpu::NumberFormat::Float && vs && ps &&
+        UiComposition::IsPreCompositeUiDraw(u32(vs->pgm_hash), u32(ps->pgm_hash),
+                                            regs.blend_control[0].enable);
+    if (pre_ui_overlay) {
+        // Redirected pre-FXAA UI/HUD draws target an RGBA16F native overlay so font/quad alpha
+        // survives cleanly (B10G11R11 had no alpha channel).
+        key.color_buffers[0].data_format = AmdGpu::DataFormat::Format16_16_16_16;
+        key.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+        key.color_buffers[0].num_conversion = AmdGpu::NumberConversion::None;
+        key.color_buffers[0].swizzle =
+            AmdGpu::CompMapping{AmdGpu::CompSwizzle::Red, AmdGpu::CompSwizzle::Green,
+                                AmdGpu::CompSwizzle::Blue, AmdGpu::CompSwizzle::Alpha};
+        key.cb_shader_mask.SetMask(0, 0xf);
+        if (!RefreshGraphicsStages(sel)) {
+            return false;
+        }
     }
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
@@ -1971,11 +2012,22 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         // Fill color blending information
         if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
             key.blend_controls[cb] = regs.blend_control[cb];
+            if (pre_ui_overlay && cb == 0) {
+                // Accumulate coverage alpha via Porter-Duff Over without changing RGB blend.
+                key.blend_controls[0].separate_alpha_blend = 1;
+                key.blend_controls[0].alpha_src_factor = AmdGpu::BlendControl::BlendFactor::One;
+                key.blend_controls[0].alpha_dst_factor =
+                    AmdGpu::BlendControl::BlendFactor::OneMinusSrcAlpha;
+                key.blend_controls[0].alpha_func = AmdGpu::BlendControl::BlendFunc::Add;
+            }
         }
 
         // Apply swizzle to target mask
         key.write_masks[cb] =
-            vk::ColorComponentFlags{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
+            pre_ui_overlay && cb == 0
+                ? (vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                   vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA)
+                : vk::ColorComponentFlags{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
 
         // Fill color samples
         const u8 prev_color_samples = std::exchange(color_samples, col_buf.NumSamples());
@@ -2299,6 +2351,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     // gow3: a compute program the precompile scanner saw ahead: its worker's result.
     if (it_pgm == program_cache.end() && hw_stage == HwStage::Compute && TakePrecompiled(params.hash)) {
         it_pgm = program_cache.find(params.hash);
+    }
+    if (it_pgm == program_cache.end()) {
+        static const bool preload_cached =
+            EmulatorSettingsImpl::Flag("GOW3_PRELOAD_ON_DEMAND_SHADERS", true);
+        if (preload_cached && TryLoadCachedProgram(params.hash)) {
+            it_pgm = program_cache.find(params.hash);
+        }
     }
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);

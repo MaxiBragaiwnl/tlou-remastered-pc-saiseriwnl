@@ -27,8 +27,9 @@ public:
 
     /// VideoOut: a display buffer the game registered. A pass drawing into one starts a frame
     /// in the GPU command stream (the flip itself runs a frame behind).
-    static void AddDisplayBuffer(VAddr address);
+    static void AddDisplayBuffer(VAddr address, u32 pixel_format = 0);
     static bool IsDisplayBuffer(VAddr address);
+    static u32 DisplayPixelFormat(VAddr address);
 
     /// GPU thread: whether passes are being looked at (armed or recording; cheap).
     static bool Active() {

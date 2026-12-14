@@ -1,15 +1,16 @@
-"""Launcher updates from the project's GitHub releases (ravencaio/tlou-remastered-pc).
+"""Launcher updates from the fork's GitHub releases (MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl).
 
-Adapted from the Uncharted: The Nathan Drake Collection port's launcher/updater.py (BilalReloaded).
-The package's VERSION file (written by tools/package_windows.sh) names the installed version; a
-copy run from the source tree has none and is never updated. An update:
-  1. latest_release(): the newest release with a newer version and a TLOU-Remastered-windows.zip
-     asset whose SHA-256 GitHub publishes (the asset's "digest"),
-  2. download(): the zip into update\\, checked against that size and SHA-256,
-  3. stage(): unpacked to update\\staged and checked (the files the package needs, its VERSION),
-  4. start_apply(): the new version's own Python runs its tools\\apply_update.py, which waits for
+Originally from ravencaio/tlou-remastered-pc, adapted from the Uncharted: The Nathan Drake
+Collection port's launcher/updater.py (BilalReloaded).
+The package's VERSION file (written by tools/package_windows.sh / tools/package_linux.sh) names
+the installed version; a copy run from the source tree has none and is never updated. An update:
+  1. latest_release(): the newest release with a newer version and a platform zip asset whose
+     SHA-256 GitHub publishes (the asset's "digest"),
+  2. download(): the zip into update/, checked against that size and SHA-256,
+  3. stage(): unpacked to update/staged and checked (the files the package needs, its VERSION),
+  4. start_apply(): the new version's own Python runs its tools/apply_update.py, which waits for
      this launcher to close, swaps the program folders (rolling back on any error) and starts
-     the new launcher. Saves, settings, logs and the shader cache (analysis\\) are not touched.
+     the new launcher. Saves, settings, logs and the shader cache (analysis/) are not touched.
 TLOU_UPDATE_API points the check at another releases list (tests; http only on 127.0.0.1).
 """
 import hashlib
@@ -26,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-REPOSITORY = "ravencaio/tlou-remastered-pc"
+REPOSITORY = "MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl"
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=20"
 USER_AGENT = "TLOU-Remastered-Launcher"
@@ -34,13 +35,14 @@ USER_AGENT = "TLOU-Remastered-Launcher"
 if sys.platform == "win32":
     ASSET = "TLOU-Remastered-windows.zip"
     REQUIRED = ("TLOU Launcher.exe", "VERSION", "python/pythonw.exe", "launcher/tlou_launcher.pyw",
-                "launcher/updater.py", "tools/apply_update.py", "tools/probe_tlou.py",
+                "launcher/banner.png", "launcher/updater.py", "tools/apply_update.py", "tools/probe_tlou.py",
                 "gow3_pc/out/gow3-probe.exe")
 else:
     ASSET = "TLOU-Remastered-linux.zip"
     REQUIRED = ("VERSION", "TLOU-Launcher", "TLOU-Game", "python/bin/python3",
-                "launcher/tlou_launcher.pyw", "launcher/updater.py", "tools/apply_update.py",
-                "tools/probe_tlou.py", "tools/run_game.py", "gow3_pc/out/gow3-probe")
+                "launcher/tlou_launcher.pyw", "launcher/banner.png", "launcher/updater.py",
+                "tools/apply_update.py", "tools/probe_tlou.py", "tools/run_game.py",
+                "gow3_pc/out/gow3-probe")
 
 
 class UpdateError(Exception):

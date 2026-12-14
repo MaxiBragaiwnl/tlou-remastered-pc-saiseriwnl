@@ -119,6 +119,7 @@ private:
     /// The presenter's frame pool still bounds how far the GPU command thread runs ahead.
     void SwapThread(std::stop_token token);
     void RunPresenter(std::function<void()> work, bool if_idle = false);
+    static void WakePresentThread(void* ctx) noexcept;
 
     std::mutex swap_mutex;
     std::condition_variable_any swap_cv;

@@ -496,6 +496,29 @@ private:
     std::thread thread;
 };
 
+u32 BufferCache::QuerySparsePageShift(const Vulkan::Instance& instance) {
+    u64 bits = MAX_ARENA_PAGE_BITS;
+    while (bits > MIN_ARENA_PAGE_BITS && (u64{2} << bits) > instance.GetMaxBufferSize()) {
+        --bits;
+    }
+    const auto families = instance.BufferQueueFamilies();
+    const vk::BufferCreateInfo probe_ci = {
+        .flags =
+            vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
+        .size = u64{1} << bits,
+        .usage = ARENA_USAGE,
+        .sharingMode = families.empty() ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent,
+        .queueFamilyIndexCount = static_cast<u32>(families.size()),
+        .pQueueFamilyIndices = families.data(),
+    };
+    const vk::DeviceBufferMemoryRequirements req_info = {
+        .pCreateInfo = &probe_ci,
+    };
+    const auto reqs = instance.GetDevice().getBufferMemoryRequirements(req_info).memoryRequirements;
+    const u64 blk = Common::AlignUp(std::max<u64>(reqs.alignment, MIN_BLOCK_SIZE), reqs.alignment);
+    return std::bit_width(blk) - 1;
+}
+
 BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                          TextureCache& texture_cache_, PageManager& tracker)

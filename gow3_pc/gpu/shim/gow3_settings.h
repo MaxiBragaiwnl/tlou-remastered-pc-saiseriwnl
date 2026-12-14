@@ -24,6 +24,7 @@ inline bool IsFsr4(int upscaler) {
 }
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
+enum FrameGenMode : int { FrameGenAuto = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenModeCount };
 
 /// Live output resolutions: the upscaler's output and the UI host targets.
 inline constexpr int OutputWidths[] = {1280, 1920, 2560, 3840};
@@ -39,6 +40,16 @@ struct Values {
     std::atomic<bool> jitter{true};
     std::atomic<bool> reactive{false};
     std::atomic<bool> object_motion{true};
+    /// gow3: Frame Generation (FSR 3.1 Optical Flow or NVIDIA DLSS Frame Generation).
+    std::atomic<bool> frame_gen{false};
+    std::atomic<int> frame_gen_mode{FrameGenAuto};
+    std::atomic<int> frame_gen_backend_active{FrameGenAuto};
+    std::atomic<bool> frame_gen_supported{false};
+    std::atomic<bool> fsr3_fg_supported{false};
+    std::atomic<bool> dlss_fg_supported{false};
+    std::atomic<bool> frame_gen_active{false};
+    std::atomic<float> frame_gen_real_fps{0.0f};
+    std::atomic<const char*> dlss_fg_problem{nullptr};
     std::atomic<float> reactive_scale{1.0f};
     std::atomic<float> reactive_threshold{0.2f};
     std::atomic<float> reactive_max{0.9f};
@@ -150,6 +161,7 @@ struct Values {
     std::atomic<bool> vibration{true};
     std::atomic<int> prompts{-1};
     std::atomic<unsigned> controls_generation{0};
+    std::atomic<uint64_t> pacing_generation{1};
     /// The controller shortcut for the in-game menu (GitHub #15: LT + R3 is also the sniper
     /// zoom): 0 LT + right stick click, 1 View + Menu together, 2 none (Insert on the keyboard,
     /// the default).
@@ -176,6 +188,10 @@ Values& Get();
 std::mutex& ControlsMutex();
 /// After a change to the controls: the pad reapplies them on its next read.
 void ControlsChanged();
+/// Bumps the frame-pacing revision and wakes any waiting VideoOut thread immediately.
+void NotifyPacingChanged() noexcept;
+uint64_t PacingGeneration() noexcept;
+void SetPacingWakeup(void (*fn)(void*) noexcept, void* ctx) noexcept;
 /// The prompts setting as the file holds it ("auto", "keyboard", ...) and parsed (-1 auto).
 const char* PromptsName(int prompts);
 int ParsePrompts(const std::string& value);
@@ -184,6 +200,9 @@ int ParsePrompts(const std::string& value);
 void Load();
 /// Checks the loaded choice before the first frame; unsupported FSR 4 uses FSR 3.1.
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411);
+/// Reports whether Frame Generation prerequisites (FSR 3.1 and/or DLSS-G) exist.
+void ConfigureFrameGenSupport(bool fsr3_supported, bool dlssg_supported = false,
+                              const char* dlssg_problem = nullptr);
 /// After device creation: DLSS availability; a DLSS setting falls back to FSR 3.1 without it.
 void ConfigureDlssSupport(bool available, const char* problem);
 /// After device creation: libxess.dll is there (`available`) and the device was created for XeSS
@@ -215,5 +234,6 @@ std::string PostEffectsText(unsigned mask);
 float PresetScale(int preset);
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
+const char* FrameGenModeName(int mode);
 
 } // namespace Gow3Settings

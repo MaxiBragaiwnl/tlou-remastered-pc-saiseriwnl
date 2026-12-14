@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D src_depth;
+layout(binding = 1, r32f) uniform writeonly image2D dst_depth;
+
+layout(push_constant) uniform CopyParams {
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= int(pc.width) || pos.y >= int(pc.height)) {
+        return;
+    }
+    float d = texelFetch(src_depth, pos, 0).r;
+    imageStore(dst_depth, pos, vec4(d, 0.0, 0.0, 0.0));
+}

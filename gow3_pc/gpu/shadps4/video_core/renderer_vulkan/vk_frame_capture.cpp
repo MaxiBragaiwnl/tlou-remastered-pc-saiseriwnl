@@ -74,8 +74,10 @@ void AddBuffers(Entry& entry) {
 bool pass_open = false;
 std::mutex display_mutex;
 std::vector<VAddr> display_buffers;
+std::vector<u32> display_formats;
 // gow3: read on every draw; the game registers a handful of display buffers once.
 std::array<std::atomic<VAddr>, 16> display_list{};
+std::array<std::atomic<u32>, 16> display_format_list{};
 std::atomic<u32> display_count{0};
 
 Target ToTarget(const VideoCore::ImageInfo& info) {
@@ -299,16 +301,44 @@ bool FrameCapture::IsDisplayBuffer(VAddr address) {
     return std::ranges::find(display_buffers, address) != display_buffers.end();
 }
 
-void FrameCapture::AddDisplayBuffer(VAddr address) {
+void FrameCapture::AddDisplayBuffer(VAddr address, u32 pixel_format) {
     std::scoped_lock lk{display_mutex};
-    if (std::ranges::find(display_buffers, address) == display_buffers.end()) {
+    const auto it = std::ranges::find(display_buffers, address);
+    if (it == display_buffers.end()) {
+        const size_t idx = display_buffers.size();
         display_buffers.push_back(address);
+        display_formats.push_back(pixel_format);
         const u32 count = display_count.load(std::memory_order_relaxed);
-        if (count < display_list.size()) {
+        if (count < display_list.size() && idx == count) {
             display_list[count].store(address, std::memory_order_relaxed);
+            display_format_list[count].store(pixel_format, std::memory_order_relaxed);
             display_count.store(count + 1, std::memory_order_release);
         }
+    } else if (pixel_format != 0) {
+        const size_t idx = size_t(it - display_buffers.begin());
+        display_formats[idx] = pixel_format;
+        if (idx < display_format_list.size()) {
+            display_format_list[idx].store(pixel_format, std::memory_order_release);
+        }
     }
+}
+
+u32 FrameCapture::DisplayPixelFormat(VAddr address) {
+    const u32 count = display_count.load(std::memory_order_acquire);
+    for (u32 i = 0; i < count; ++i) {
+        if (display_list[i].load(std::memory_order_relaxed) == address) {
+            return display_format_list[i].load(std::memory_order_acquire);
+        }
+    }
+    if (count < display_list.size()) {
+        return 0;
+    }
+    std::scoped_lock lk{display_mutex};
+    const auto it = std::ranges::find(display_buffers, address);
+    if (it == display_buffers.end()) {
+        return 0;
+    }
+    return display_formats[size_t(it - display_buffers.begin())];
 }
 
 void FrameCapture::BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_colors,

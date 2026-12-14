@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 IFreemz, gow3 contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// gow3: NVIDIA DLSS Super Resolution through the optional gow3_dlss.dll bridge (gpu/
-// dlss_bridge, MIT), loaded at run time from next to gow3-probe.exe together with NVIDIA's
-// nvngx_dlss.dll. The port itself contains no NVIDIA code; without the DLLs, on other GPUs or
-// with GOW3_DLSS=0 nothing changes. Adapted from IFreemz/shadPS4-Bloodborne-DLSS-FSR
-// (vk_dlss_ngx).
+// gow3: NVIDIA DLSS Super Resolution & DLSS Frame Generation through the optional gow3_dlss bridge
+// (gpu/dlss_bridge). Built with no NVIDIA code: loads the bridge DLL/SO when present alongside
+// the NGX runtime libraries.
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,21 +19,26 @@ namespace Vulkan {
 
 class Dlss {
 public:
-    /// The process-wide instance, or null when the DLLs are absent or GOW3_DLSS=0.
     static Dlss* Get();
     ~Dlss();
 
-    /// Instance and device creation: adds what NGX needs (or disables DLSS when it is missing).
+    /// Instance and device creation: adds what NGX needs for Super Resolution and (when
+    /// available) Frame Generation. Disables DLSS cleanly if the GPU or driver cannot run it.
     void AppendInstanceExtensions(std::vector<const char*>& enabled);
     void AppendDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical,
                                 std::vector<const char*>& enabled);
     /// After the device exists.
-    void Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::Device device);
+    void Initialize(vk::Instance instance, vk::PhysicalDevice physical, VkDevice device);
     void Shutdown();
 
     [[nodiscard]] bool Available() const;
-    /// Why DLSS cannot run on this system (empty when it can, or before device creation).
+    /// Why DLSS Super Resolution cannot run on this system (empty when it can).
     [[nodiscard]] std::string Problem() const;
+
+    [[nodiscard]] bool FrameGenAvailable() const;
+    /// Why DLSS Frame Generation cannot run on this system (empty when it can).
+    [[nodiscard]] std::string FrameGenProblem() const;
+    [[nodiscard]] u32 FrameGenMaxMultiframe() const;
 
     struct Resource {
         vk::Image image;
@@ -43,27 +47,75 @@ public:
         vk::ImageAspectFlags aspect;
         u32 width, height;
     };
+
     struct FeatureDesc {
-        u32 input_width, input_height, output_width, output_height;
+        u32 input_width, input_height;
+        u32 output_width, output_height;
         int quality;
         bool hdr;
-        bool operator==(const FeatureDesc&) const = default;
-    };
-    struct Frame {
-        Resource color, depth, motion, output;
-        float jitter_x, jitter_y;
-        bool reset;
-        float frame_ms;
-        float sharpness;
+
+        bool operator==(const FeatureDesc&) const noexcept = default;
     };
 
-    /// DLSS quality mode for an output/render size ratio (0 DLAA .. 4 Ultra Performance).
-    static int QualityForScale(float scale);
+    struct Frame {
+        Resource color, depth, motion, output;
+        float jitter_x = 0.0f;
+        float jitter_y = 0.0f;
+        bool reset = false;
+        float frame_ms = 16.6f;
+        float sharpness = 0.0f;
+    };
+
+    struct FgFeatureDesc {
+        u32 display_width, display_height;
+        u32 render_width, render_height;
+        vk::Format backbuffer_format;
+        bool depth_inverted = false;
+        bool hdr = false;
+
+        bool operator==(const FgFeatureDesc&) const noexcept = default;
+    };
+
+    struct FgFrame {
+        Resource backbuffer;
+        Resource hudless;
+        Resource depth;
+        Resource motion;
+        Resource output;
+        std::array<float, 2> jitter{};
+        std::array<float, 2> mvec_scale{1.0f, 1.0f};
+        float camera_near = 0.1f;
+        float camera_far = 3000.0f;
+        float camera_fov_y = 1.0f;
+        float camera_aspect = 16.0f / 9.0f;
+        std::array<float, 3> camera_pos{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> camera_up{0.0f, 1.0f, 0.0f};
+        std::array<float, 3> camera_right{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> camera_forward{0.0f, 0.0f, 1.0f};
+        std::array<float, 16> camera_view_to_clip{};
+        std::array<float, 16> clip_to_camera_view{};
+        std::array<float, 16> clip_to_prev_clip{};
+        std::array<float, 16> prev_clip_to_clip{};
+        u64 frame_id = 0;
+        bool depth_inverted = false;
+        bool hdr = false;
+        bool reset = false;
+        u32 multi_frame_count = 1;
+        u32 multi_frame_index = 1;
+    };
+
     [[nodiscard]] bool HasFeature(const FeatureDesc& desc) const;
-    /// Records the feature creation. The GPU must be done with the previous one.
     bool CreateFeature(vk::CommandBuffer command, const FeatureDesc& desc);
     bool Evaluate(vk::CommandBuffer command, const Frame& frame);
     void ReleaseFeature();
+
+    [[nodiscard]] bool HasFrameGenFeature(const FgFeatureDesc& desc) const;
+    bool CreateFrameGenFeature(vk::CommandBuffer command, const FgFeatureDesc& desc);
+    bool EvaluateFrameGen(vk::CommandBuffer command, const FgFrame& frame);
+    void ReleaseFrameGenFeature();
+
+    /// Matches TemporalUpscaler::EnsureResources' render-to-output scale.
+    static int QualityForScale(float scale) noexcept;
 
 private:
     Dlss();

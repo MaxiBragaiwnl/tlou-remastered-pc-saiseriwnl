@@ -2508,6 +2508,7 @@ void Rasterizer::OnFrameCompute(const Shader::Info& cs) {
         if (upscaler->CompositeFrames()) {
             upscaler->OnComputeComposite(frame);
         }
+        upscaler->OnFrameBeforeStart(frame);
         // The HUD draws into this display buffer after it start no second frame (DrawRecord).
         frame_display_address = address;
         StartFrame(frame);
@@ -2664,6 +2665,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (upscaler->CompositeFrames() && fragment &&
         upscaler->OnComposite(fragment->pgm_hash, cb_descs[0].first)) {
         bind_prepared = nullptr; // as after a draw: later dispatches bind without its sharps
+        upscaler->OnFrameBeforeStart(cb_descs[0].first);
         frame_start();           // the guest's copy is replaced by the upscale
         return;
     }
@@ -2893,6 +2895,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             draw();
         }
     });
+    if (upscaler->CompositeFrames()) {
+        if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            post_ps && UiComposition::IsPostPostProcessShader(u32(post_ps->pgm_hash)) &&
+            cb_descs[0].first) {
+            upscaler->OnPostPostProcessing(cb_descs[0].first);
+        }
+    }
     // gow3: the camera of the game's velocity pass (GOW3_VELOCITY_PS): its constant
     // buffer, as this draw reads it, for the upscaler's motion vectors.
     if (camera_motion->VelocityMode()) {
@@ -3194,6 +3203,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
     });
     DebugState.IncDrawCall();
+    if (upscaler->CompositeFrames()) {
+        if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            post_ps && UiComposition::IsPostPostProcessShader(u32(post_ps->pgm_hash)) &&
+            cb_descs[0].first) {
+            upscaler->OnPostPostProcessing(cb_descs[0].first);
+        }
+    }
 
     ResetBindings(false);
     scheduler.KickRecording();
@@ -7080,6 +7096,13 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
+    if (pipeline && upscaler->CompositeFrames() && key.mrt_mask == 1u && !db_desc.first) {
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        sig.pre_ui_overlay = upscaler->IsPreUiTarget(
+            cb_descs[0].first, db_desc.first, vs ? u32(vs->pgm_hash) : 0u,
+            ps ? u32(ps->pgm_hash) : 0u, regs.blend_control[0].enable);
+    }
     return sig;
 }
 
@@ -7451,11 +7474,23 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         image->usage.render_target = 1u;
         if (cb == 0 && upscaler->Enabled()) {
             color_redirected = upscaler->RedirectColor(image_id, desc.view_info, redirect);
+            if (!color_redirected && !db_desc.first && upscaler->CompositeFrames() &&
+                key.color_buffers[0].data_format == AmdGpu::DataFormat::Format16_16_16_16) {
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                color_redirected = upscaler->RedirectPreUiColor(
+                    image_id, db_desc.first, vs ? u32(vs->pgm_hash) : 0u,
+                    ps ? u32(ps->pgm_hash) : 0u, regs.blend_control[0].enable, redirect);
+            }
             if (color_redirected) {
                 guest_extent = {image->info.size.width, image->info.size.height};
                 original_color = {attachment.image_view, attachment.image_layout};
                 attachment.image_view = redirect.view;
                 attachment.image_layout = redirect.layout;
+                if (redirect.clear) {
+                    attachment.is_clear = 1;
+                    attachment.clear_value = {0u, 0u, 0u, 0u};
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
+#include "video_core/renderer_vulkan/ui_composition.h"
 #include "shader_recompiler/runtime_info.h"
 
 #include <atomic>
@@ -209,6 +210,55 @@ float CameraMotion::Near() const noexcept {
     return -current.proj[3] / current.proj[2];
 }
 
+CameraMotion::Basis CameraMotion::CameraBasis() const noexcept {
+    Basis basis;
+    if (velocity_mode || !current.valid) {
+        return basis;
+    }
+    const auto normalize = [](std::array<float, 3> v) -> std::array<float, 3> {
+        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (!std::isfinite(len) || len < 1e-6f) {
+            return {};
+        }
+        return {v[0] / len, v[1] / len, v[2] / len};
+    };
+    const auto r = normalize({current.inv_view[0], current.inv_view[4], current.inv_view[8]});
+    const auto u = normalize({current.inv_view[1], current.inv_view[5], current.inv_view[9]});
+    const auto f = normalize({current.inv_view[2], current.inv_view[6], current.inv_view[10]});
+    if ((r[0] != 0.0f || r[1] != 0.0f || r[2] != 0.0f) &&
+        (u[0] != 0.0f || u[1] != 0.0f || u[2] != 0.0f) &&
+        (f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f)) {
+        basis.right = r;
+        basis.up = u;
+        basis.forward = f;
+        if (std::isfinite(current.inv_view[3]) && std::isfinite(current.inv_view[7]) &&
+            std::isfinite(current.inv_view[11])) {
+            basis.position = {current.inv_view[3], current.inv_view[7], current.inv_view[11]};
+        }
+    }
+    return basis;
+}
+
+DlssgMath::Matrices CameraMotion::ComputeDlssgMatrices(float aspect_ratio,
+                                                       float far_plane) const noexcept {
+    if (velocity_mode && velocity_camera.valid) {
+        const auto m = DlssgMath::FromVelocityCamera(velocity_camera.to_previous_clip,
+                                                     velocity_camera.uv_to_view,
+                                                     velocity_camera.depth_to_z);
+        if (m.valid) {
+            return m;
+        }
+    }
+    if (!velocity_mode && current.valid && previous.valid) {
+        const auto view_to_prev = Multiply(previous.view, current.inv_view);
+        const auto m = DlssgMath::FromStandardCamera(current.proj, previous.proj, view_to_prev);
+        if (m.valid) {
+            return m;
+        }
+    }
+    return DlssgMath::FallbackPerspective(VerticalFov(), aspect_ratio, Near(), far_plane);
+}
+
 std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noexcept {
     if (velocity_mode) {
         // gow3: the velocity pass's camera in taa.comp's terms: view z = w / (depth - z) and view
@@ -323,6 +373,10 @@ void CameraMotion::OnVelocityConstants(const float* c, u32 dwords) {
                        std::all_of(camera.to_previous_clip.begin(),
                                    camera.to_previous_clip.end(),
                                    [](float v) { return std::isfinite(v); });
+        if (camera.valid &&
+            (!previous_velocity_valid || UiComposition::IsVelocityCameraCut(camera.to_previous_clip))) {
+            velocity_cut = true;
+        }
         return;
     }
     if (dwords < 60) {
@@ -343,6 +397,10 @@ void CameraMotion::OnVelocityConstants(const float* c, u32 dwords) {
     camera.valid = c[9] != 0.0f &&
                    std::all_of(camera.to_previous_clip.begin(), camera.to_previous_clip.end(),
                                [](float v) { return std::isfinite(v); });
+    if (camera.valid &&
+        (!previous_velocity_valid || UiComposition::IsVelocityCameraCut(camera.to_previous_clip))) {
+        velocity_cut = true;
+    }
     // The shown camera's heading for the mouse controls (gow3gpu_camera_yaw: which game camera is on
     // screen), and with GOW3_CAMERA_LOG=1 its direction every frame, for measuring how the game turns
     // the camera from the right stick.
@@ -454,7 +512,14 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     if (!frame_has_camera) InvalidateHistory();
     frame_has_camera = false;
     depth_id = {};
+    previous_velocity_valid = velocity_camera.valid;
     velocity_camera.valid = false;
+}
+
+bool CameraMotion::ConsumeVelocityCut() noexcept {
+    const bool cut = velocity_cut;
+    velocity_cut = false;
+    return cut;
 }
 
 void CameraMotion::Overlay(VideoCore::ImageId frame) {

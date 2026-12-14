@@ -103,6 +103,11 @@ public:
         return *Singleton<ElfInfo>::Instance();
     }
 
+    void SetHeadlessSerial(std::string serial) {
+        initialized = true;
+        game_serial = std::move(serial);
+    }
+
     [[nodiscard]] std::string_view GameSerial() const {
         ASSERT(initialized);
         return Instance().game_serial;

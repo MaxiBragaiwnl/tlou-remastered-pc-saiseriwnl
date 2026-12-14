@@ -41,6 +41,8 @@ class Runtime;
 class CameraMotion;
 class SceneTargets;
 
+class FrameGenerator;
+
 class TemporalUpscaler {
 public:
     TemporalUpscaler(const Instance& instance, Scheduler& scheduler,
@@ -80,6 +82,7 @@ public:
     /// draw's render state (Rasterizer::BeginRendering).
     [[nodiscard]] u64 RedirectState() const noexcept {
         return u64(ui_phase) | u64(display_redirect) << 1 | u64(done_this_frame) << 2 |
+               u64(bool(post_color)) << 3 | u64(pre_ui_drawn) << 4 |
                u64(ui_color.index) << 8 | u64(ui_depth.index) << 36;
     }
 
@@ -106,7 +109,19 @@ public:
         vk::ImageLayout layout;
         u32 width, height;
         bool native_ui = false;
+        bool clear = false;
     };
+    void OnPostPostProcessing(VideoCore::ImageId color);
+    [[nodiscard]] bool IsPreUiTarget(VideoCore::ImageId color, VideoCore::ImageId depth,
+                                     u32 vs_hash, u32 ps_hash, bool blend_enable) const;
+    bool RedirectPreUiColor(VideoCore::ImageId color, VideoCore::ImageId depth, u32 vs_hash,
+                            u32 ps_hash, bool blend_enable, Target& target);
+    [[nodiscard]] bool CompositedUiActive() const noexcept {
+        return last_frame_composited_ui;
+    }
+    [[nodiscard]] bool GameplayRcasApplied() const noexcept {
+        return last_frame_gameplay_rcas;
+    }
     /// Render target redirection (UI passes, display pass): false when not redirected.
     /// `view` is the game's view of the image: redirected views mirror its format (sRGB) and,
     /// for sampling, its channel swizzle.
@@ -126,6 +141,8 @@ public:
         vk::Image image;
         vk::Format format;
         u32 width, height;
+        bool composited_ui = false;
+        bool gameplay_rcas = false;
     };
     bool DisplayOverride(VAddr address, Display& display);
 
@@ -141,6 +158,12 @@ public:
     /// display buffer of the output size, where the HUD draws after it go. The caller starts the
     /// next frame.
     bool OnComputeComposite(VideoCore::ImageId display);
+    /// Computes motion vectors when needed and snapshots clean HUD-less scene color for FSR 3.1
+    /// Frame Generation right before StartFrame resets camera motion and depth state.
+    void OnFrameBeforeStart(VideoCore::ImageId display_frame);
+    [[nodiscard]] FrameGenerator& GetFrameGenerator() noexcept {
+        return *frame_gen;
+    }
     [[nodiscard]] bool CompositeFrames() const noexcept {
         return composite_frames;
     }
@@ -239,6 +262,7 @@ private:
     std::array<float, 2> jitter{};
     u32 jitter_index = 0;
     bool reset = true;
+    bool fg_reset = true;
     u64 frame_id = 0;
     std::chrono::steady_clock::time_point last_frame{};
 
@@ -277,6 +301,8 @@ private:
         vk::Format format{};
         u32 width = 0, height = 0;
         bool valid = false;
+        bool composited_ui = false;
+        bool gameplay_rcas = false;
     };
     std::mutex display_mutex;
     std::unordered_map<VAddr, DisplayImage> displays;
@@ -290,6 +316,27 @@ private:
     /// The format storage writes reach ui_image through: 8-bit frames through an RGBA8 UNORM
     /// view (sRGB images cannot be storage), others (10-bit) in their own format.
     [[nodiscard]] vk::Format UiStorageFormat() const;
+    void RunRcasSharpen(vk::CommandBuffer cmdbuf, vk::Image target, vk::ImageView target_view,
+                        vk::Pipeline pipeline, float strength, u32 w, u32 h);
+    void EnsurePreUiResources(u32 w, u32 h);
+    bool ApplyGameplayRcas(vk::CommandBuffer cmdbuf, vk::Image target, u32 w, u32 h);
+    void CompositePreUiOverlay(vk::CommandBuffer cmdbuf);
+    VideoCore::ImageId post_color{};
+    bool pre_ui_drawn = false;
+    bool pre_ui_opaque = false;
+    u32 pre_ui_draws_this_frame = 0;
+    u32 pre_ui_quads_this_frame = 0;
+    bool last_frame_composited_ui = false;
+    bool last_frame_gameplay_rcas = false;
+    bool hudless_valid = false;
+    u32 pre_ui_width = 0, pre_ui_height = 0;
+    vk::Format pre_ui_format = vk::Format::eUndefined;
+    VideoCore::UniqueImage ui_overlay_image;
+    VideoCore::UniqueImage hudless_image;
+    vk::UniqueImageView ui_overlay_view;
+    vk::UniqueImageView hudless_view;
+    std::chrono::steady_clock::time_point last_fg_frame{};
+    float smoothed_fg_ms = 0.0f;
     u64 composite_ps = 0;
     u64 tonemap_ps = 0;               ///< the draw finishing the frame (GOW3_UI_TONEMAP_PS)
     VideoCore::ImageId tonemap_target{};
@@ -335,11 +382,19 @@ private:
     vk::UniquePipelineLayout taa_sharpen_pipeline_layout;
     vk::UniquePipeline taa_sharpen_pipeline;
     vk::UniquePipeline taa_sharpen_ldr_pipeline;
+    vk::UniquePipeline taa_sharpen_generic_pipeline;
+    vk::UniqueDescriptorSetLayout ui_composite_desc_layout;
+    vk::UniquePipelineLayout ui_composite_pipeline_layout;
+    vk::UniquePipeline ui_composite_pipeline;
     // ExtraSharpen: a copy of the upscaled frame (RCAS reads neighbours) and the target views.
     VideoCore::UniqueImage extra_sharpen_image;
     vk::UniqueImageView extra_sharpen_view;
     u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
     vk::UniqueImageView ui_storage_view;
+    std::unique_ptr<FrameGenerator> frame_gen;
+    VideoCore::UniqueImage fg_motion_image;
+    vk::UniqueImageView fg_motion_view;
+    u32 fg_motion_width = 0, fg_motion_height = 0;
 };
 
 } // namespace Vulkan

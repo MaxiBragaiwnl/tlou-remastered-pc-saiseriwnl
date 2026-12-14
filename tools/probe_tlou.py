@@ -27,8 +27,9 @@ def find_update(game):
         return None
     candidates = [Path(chosen)] if chosen else [game.parent / (game.name + s) for s in UPDATE_SUFFIXES]
     for candidate in candidates:
-        if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file():
-            return candidate.resolve()
+        for root in (candidate / "uroot", candidate):
+            if (root / "eboot.bin").is_file() and (root / "sce_sys/param.sfo").is_file():
+                return root.resolve()
     return None
 
 
@@ -637,6 +638,7 @@ def main():
         print("ISA emulation active for: " + ", ".join(isa_names))
 
     env = dict(os.environ)
+    gow3_data.apply_intel_linux_defaults(env)
     if isa_names and not cpu_features.missing_blocking():
         env["GOW3_CPU_CHECK"] = "0"           # the runtime would stop on the sets that are emulated now
     # The Windows runtime links against MSYS2 CLANG64's own DLLs (libstdc++ and friends),
@@ -876,8 +878,8 @@ def main():
         env.setdefault("GOW3_UPSCALE_BEFORE_CS", "8bfb95d1")
         env.setdefault("GOW3_FRAME_CS", "15d34dcb")
         env.setdefault("GOW3_JITTER_PS", "a1f94b7c")
-        # The characters' own motion comes from the other games' vertex shaders: camera motion only.
-        env.setdefault("GOW3_CHARACTER_MOTION", "0")
+        # Characters' own motion uses TLOU's equal-depth prepass G-buffer when object_motion is enabled.
+        env.setdefault("GOW3_CHARACTER_MOTION", "1")
         env["GOW3_SCENE_SIZE"] = f"{size[0]}x{size[1]}"
         fsr4 = ROOT / "gow3_pc/fsr4_shaders"
         if fsr4.is_dir():

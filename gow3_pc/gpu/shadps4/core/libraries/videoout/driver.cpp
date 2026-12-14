@@ -19,11 +19,13 @@
 #endif
 #ifndef _WIN32
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include "common/assert.h"
 #include "gow3_toggles.h"
 #include "gow3_settings.h"
 #include "gow3_graphics.h"
+#include "gow3_pacing.h"
 #include "gow3_loading.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -135,6 +137,7 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     if (separate_swap) {
         swap_thread = std::jthread([&](std::stop_token token) { SwapThread(token); });
     }
+    Gow3Settings::SetPacingWakeup(&VideoOutDriver::WakePresentThread, this);
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
 }
 
@@ -171,7 +174,22 @@ void VideoOutDriver::SwapThread(std::stop_token token) {
     }
 }
 
-VideoOutDriver::~VideoOutDriver() = default;
+VideoOutDriver::~VideoOutDriver() {
+    Gow3Settings::SetPacingWakeup(nullptr, nullptr);
+    present_thread.request_stop();
+    {
+        std::scoped_lock lk{mutex};
+    }
+    request_cv.notify_all();
+}
+
+void VideoOutDriver::WakePresentThread(void* ctx) noexcept {
+    auto* self = static_cast<VideoOutDriver*>(ctx);
+    {
+        std::scoped_lock lk{self->mutex};
+    }
+    self->request_cv.notify_all();
+}
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
     if (main_port.is_open) {
@@ -287,7 +305,7 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
             .address_left = address,
             .address_right = 0,
         };
-        Vulkan::FrameCapture::AddDisplayBuffer(address);
+        Vulkan::FrameCapture::AddDisplayBuffer(address, static_cast<u32>(attribute->pixel_format));
 
         // Reset flip label also when registering buffer
         port->buffer_labels[startIndex + i] = 0;
@@ -668,6 +686,20 @@ void VideoOutDriver::Flip(const Request& req) {
                     private_mib = memory.PrivateUsage >> 20;
                     working_mib = memory.WorkingSetSize >> 20;
                 }
+#else
+                if (FILE* statm = std::fopen("/proc/self/statm", "r")) {
+                    unsigned long long size_pages = 0, resident_pages = 0, shared_pages = 0;
+                    if (std::fscanf(statm, "%llu %llu %llu", &size_pages, &resident_pages,
+                                    &shared_pages) == 3) {
+                        const long page_size = ::sysconf(_SC_PAGESIZE);
+                        const u64 page_bytes = page_size > 0 ? static_cast<u64>(page_size) : 4096ULL;
+                        working_mib = (resident_pages * page_bytes) >> 20;
+                        const u64 priv_pages =
+                            resident_pages > shared_pages ? (resident_pages - shared_pages) : 0;
+                        private_mib = (priv_pages * page_bytes) >> 20;
+                    }
+                    std::fclose(statm);
+                }
 #endif
                 const bool vram = instance.CanReportMemoryUsage();
                 std::printf("Memory: RAM %llu MiB private, %llu MiB working set; video memory %llu of "
@@ -979,17 +1011,46 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count());
     };
-    const auto current_limit = [&] {
-        if (loading_screen()) {
-            return Gow3Loading::FrameLimit();
-        }
+    static const double refresh = Gow3DisplayRefreshRate();
+    const bool adaptive_vblank = EmulatorSettings.GetVblankFrequency() == 480;
+    const u32 env_limit = fixed_limit ? EmulatorSettings.GetFrameLimit() : 0u;
+    const int max_fps_limit = fixed_limit ? 1000000 : Gow3Graphics::MaxFpsLimit;
+    Gow3Pacing::FrameGenGate fg_gate{};
+    const auto compute_plan = [&](bool loading_now) {
         const auto& s = Gow3Settings::Get();
-        return fixed_limit ? EmulatorSettings.GetFrameLimit()
-                           : u32(Gow3Graphics::PresentLimit(s.fps_limit));
+        const bool fg_enabled = s.frame_gen.load(std::memory_order_relaxed) &&
+                                s.frame_gen_supported.load(std::memory_order_relaxed);
+        const bool fg_paced =
+            fg_gate.Update(fg_enabled, s.frame_gen_active.load(std::memory_order_relaxed));
+        const Gow3Pacing::VideoOutInputs inputs{
+            .loading = loading_now,
+            .loading_limit = loading_now ? Gow3Loading::FrameLimit() : 0u,
+            .fixed_limit = fixed_limit,
+            .env_limit = env_limit,
+            .menu_fps_limit = s.fps_limit.load(std::memory_order_relaxed),
+            .vsync = s.vsync.load(std::memory_order_relaxed),
+            .fg_enabled = fg_enabled,
+            .fg_active_paced = fg_paced,
+            .adaptive_vblank = adaptive_vblank,
+            .refresh_hz = refresh,
+            .base_period = base_period,
+        };
+        return Gow3Pacing::ComputeVideoOutPacing(inputs, max_fps_limit);
     };
-    u32 frame_limit = current_limit();
-    auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
-                                    : std::chrono::nanoseconds(0);
+    // gow3 18 Oct 2026: the frame rate unlocked (480 Hz vblank, the limit paces the presents)
+    // with VSync and a limit at or above the display's refresh rate: frames the game made
+    // faster than the display queued up behind VSync and the game was held back in bursts.
+    // On the user's 75 Hz monitor at the 120 limit: two or three 6 ms frames, then one of
+    // 25-35 ms (75 FPS, 1% lows 32, 28% of the frames over 20 ms). The vblank then follows the
+    // display (up to 120 Hz) and the game paces itself to it, as at 60: 75 FPS, 1% lows 66,
+    // none over 20 ms. Live with the menu's VSync and limit; displays above 120 Hz, VSync off
+    // and lower limits keep the fast vblank (frames shown as soon as they are done).
+    Gow3Pacing::VideoOutPlan active_plan = compute_plan(loading_screen());
+    u32 frame_limit = active_plan.frame_limit;
+    auto frame_period = active_plan.frame_period;
+    vblank_period = active_plan.vblank_period;
+    timer = Common::AccurateTimer{vblank_period};
+    u64 seen_gen = Gow3Settings::PacingGeneration();
     auto next_flip = std::chrono::steady_clock::now();
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
                 EmulatorSettings.GetVblankFrequency(), frame_limit);
@@ -1006,28 +1067,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     // gow3: with a frame limit (uncapped presets) a queued flip is presented as soon as it
     // arrives and its slot allows, between vblanks, instead of on the next vblank tick.
-    bool immediate_flips = frame_limit != 0;
-
-    // gow3 18 Oct 2026: the frame rate unlocked (480 Hz vblank, the limit paces the presents)
-    // with VSync and a limit at or above the display's refresh rate: frames the game made
-    // faster than the display queued up behind VSync and the game was held back in bursts.
-    // On the user's 75 Hz monitor at the 120 limit: two or three 6 ms frames, then one of
-    // 25-35 ms (75 FPS, 1% lows 32, 28% of the frames over 20 ms). The vblank then follows the
-    // display (up to 120 Hz) and the game paces itself to it, as at 60: 75 FPS, 1% lows 66,
-    // none over 20 ms. Live with the menu's VSync and limit; displays above 120 Hz, VSync off
-    // and lower limits keep the fast vblank (frames shown as soon as they are done).
-    const bool adaptive_vblank = EmulatorSettings.GetVblankFrequency() == 480;
-    const auto paced_period = [&](u32 limit) {
-        if (!adaptive_vblank || loading_screen()) {
-            return base_period;
-        }
-        static const double refresh = Gow3DisplayRefreshRate();
-        const bool vsync = Gow3Settings::Get().vsync;
-        if (vsync && refresh > 29.5 && refresh < 120.5 && (limit == 0 || limit + 0.5 >= refresh)) {
-            return std::chrono::nanoseconds(s64(1e9 / refresh));
-        }
-        return base_period;
-    };
+    bool immediate_flips = frame_limit != 0 || active_plan.fg_paced;
 
     // gow3: prerecorded movies (cutscenes)
     // show one video frame per vblank of a 60 Hz display; with the frame rate unlocked (480 Hz
@@ -1088,26 +1128,33 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 #endif
 
     while (!token.stop_requested()) {
-        if (const u32 limit = current_limit(); limit != frame_limit) {
-            frame_limit = limit;
-            frame_period = limit ? std::chrono::nanoseconds(1000000000 / limit) : std::chrono::nanoseconds(0);
-            vblank_period = base_period - std::chrono::nanoseconds(1); // re-evaluated below
-            immediate_flips = limit != 0;
-            next_flip = std::chrono::steady_clock::now();
-            std::printf("VideoOut: frame limit %u FPS\n", limit);
+        const u64 latest_gen = Gow3Settings::PacingGeneration();
+        const auto plan = compute_plan(loading_screen());
+        if (plan.frame_limit != active_plan.frame_limit || plan.fg_paced != active_plan.fg_paced) {
+            if (plan.fg_paced) {
+                std::printf("VideoOut: frame limit %u FPS (FrameGen %u real)\n",
+                            plan.frame_limit ? plan.frame_limit : plan.real_target_fps * 2u,
+                            plan.real_target_fps);
+            } else {
+                std::printf("VideoOut: frame limit %u FPS\n", plan.frame_limit);
+            }
         }
-        if (const auto period = paced_period(frame_limit); period != vblank_period) {
-            vblank_period = period;
-            timer = Common::AccurateTimer{period};
-            // Following the display, presents keep its rate too (the higher limit let them run
-            // ahead between vblanks and queue up behind VSync again).
-            frame_period = period != base_period ? period
-                           : frame_limit         ? std::chrono::nanoseconds(1000000000 / frame_limit)
-                                                 : std::chrono::nanoseconds(0);
-            next_flip = std::chrono::steady_clock::now();
+        if (plan.vblank_period != vblank_period) {
+            vblank_period = plan.vblank_period;
+            timer = Common::AccurateTimer{vblank_period};
             chain_ticks = false;
-            std::printf("VideoOut: vblank %.2f Hz (%s)\n", 1e9 / double(period.count()),
-                        period == base_period ? "fast" : "follows the display with VSync");
+            std::printf("VideoOut: vblank %.2f Hz (%s)\n", 1e9 / double(vblank_period.count()),
+                        vblank_period == base_period ? "fast"
+                        : plan.fg_paced             ? "follows the display with FrameGen"
+                                                    : "follows the display with VSync");
+        }
+        if (plan != active_plan || latest_gen != seen_gen) {
+            active_plan = plan;
+            frame_limit = plan.frame_limit;
+            frame_period = plan.frame_period;
+            immediate_flips = frame_limit != 0 || plan.fg_paced;
+            next_flip = std::chrono::steady_clock::now();
+            seen_gen = latest_gen;
         }
         const bool fast_vblank = vblank_period < movie_period - std::chrono::microseconds(500);
         timer.Start();
@@ -1150,10 +1197,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
             next_movie_vblank = std::max(next_movie_vblank + movie_period, now - movie_period);
         }
-        const bool flip_slot = movie || !frame_limit || now >= next_flip;
+        const bool flip_slot = movie || frame_period.count() <= 0 || now >= next_flip;
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
-            if (request && frame_limit) {
+            if (request && frame_period.count() > 0) {
                 next_flip = NextFlipDeadline(next_flip, std::chrono::steady_clock::now(),
                                              frame_period);
             }
@@ -1226,11 +1273,19 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             chain_ticks = true;
             continue;
         }
+        bool pacing_updated = false;
         while (!token.stop_requested()) {
             {
                 std::unique_lock lk{mutex};
-                if (!request_cv.wait_until(lk, tick_deadline,
-                                           [&] { return !requests.empty(); })) {
+                const bool wake = request_cv.wait_until(lk, tick_deadline, [&] {
+                    return token.stop_requested() || !requests.empty() ||
+                           Gow3Settings::PacingGeneration() != seen_gen;
+                });
+                if (token.stop_requested() || Gow3Settings::PacingGeneration() != seen_gen) {
+                    pacing_updated = true;
+                    break;
+                }
+                if (!wake) {
                     break; // next vblank
                 }
             }
@@ -1238,7 +1293,15 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 if (next_flip >= tick_deadline) {
                     break;
                 }
-                std::this_thread::sleep_until(next_flip);
+                std::unique_lock lk{mutex};
+                request_cv.wait_until(lk, next_flip, [&] {
+                    return token.stop_requested() ||
+                           Gow3Settings::PacingGeneration() != seen_gen;
+                });
+                if (token.stop_requested() || Gow3Settings::PacingGeneration() != seen_gen) {
+                    pacing_updated = true;
+                    break;
+                }
             }
             const auto request = receive_request();
             if (request) {
@@ -1249,7 +1312,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 FRAME_END;
             }
         }
-        std::this_thread::sleep_until(tick_deadline);
+        if (!pacing_updated) {
+            std::unique_lock lk{mutex};
+            request_cv.wait_until(lk, tick_deadline, [&] {
+                return token.stop_requested() || Gow3Settings::PacingGeneration() != seen_gen;
+            });
+        }
     }
 }
 

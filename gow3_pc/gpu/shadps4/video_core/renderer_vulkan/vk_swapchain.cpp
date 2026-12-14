@@ -11,13 +11,15 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "ffx_vk_framegeneration_presenter.h"
+#include "ffx_vk_portable.h"
 #include "gow3_graphics.h"
 #include "gow3_settings.h"
 #include "gow3_toggles.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
-#include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
 
@@ -28,6 +30,14 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
+    FfxVkPortableDeviceCapabilities caps{};
+    caps.structSize = sizeof(caps);
+    const bool fg_supported =
+        ffxVkPortableQueryDeviceCapabilities(instance.GetPhysicalDevice(), &caps) ==
+            FFX_VK_PORTABLE_OK &&
+        caps.fsr3FrameGenerationPrerequisites &&
+        instance.IsStorageImageWriteWithoutFormatEnabled();
+    Gow3Settings::ConfigureFrameGenSupport(fg_supported);
     FindPresentFormat();
     FindPresentMode();
 
@@ -121,14 +131,19 @@ void Swapchain::SetHDR(bool hdr) {
                                                  : surface_format.format);
 }
 
-bool Swapchain::AcquireNextImage() {
+vk::Semaphore Swapchain::NextAcquireSemaphore() {
+    const vk::Semaphore sem = image_acquired[acquire_index];
+    acquire_index = (acquire_index + 1) % static_cast<u32>(image_acquired.size());
+    return sem;
+}
+
+vk::Result Swapchain::AcquireRawImage(VkSemaphore semaphore, u32* out_index) {
     vk::Device device = instance.GetDevice();
-    vk::Result result;
+    vk::Result result{};
     {
         Gow3Stats::WaitTimer timer{Gow3Stats::acquire_ns};
         result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                            image_acquired[frame_index], VK_NULL_HANDLE,
-                                            &image_index);
+                                            vk::Semaphore{semaphore}, VK_NULL_HANDLE, out_index);
     }
 
     switch (result) {
@@ -146,17 +161,49 @@ bool Swapchain::AcquireNextImage() {
         UNREACHABLE();
         break;
     }
+    return result;
+}
 
+bool Swapchain::AcquireNextImage() {
+    const vk::Semaphore sem = NextAcquireSemaphore();
+    const vk::Result result = AcquireRawImage(static_cast<VkSemaphore>(sem), &image_index);
+    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+        last_acquired_semaphore = sem;
+    }
     return !needs_recreation;
 }
 
+bool Swapchain::AcquireNextImagePair(FfxVkFrameGenerationAcquiredPair* out_pair) {
+    const vk::Semaphore generated_sem = NextAcquireSemaphore();
+    const vk::Semaphore real_sem = NextAcquireSemaphore();
+    const auto acquire_cb = +[](void* user_data, VkSemaphore available_semaphore,
+                                uint32_t* out_image_index) -> VkResult {
+        auto* self = static_cast<Swapchain*>(user_data);
+        return static_cast<VkResult>(self->AcquireRawImage(available_semaphore, out_image_index));
+    };
+    const VkResult res = ffxVkFrameGenerationAcquirePair(
+        acquire_cb, this, static_cast<VkSemaphore>(generated_sem),
+        static_cast<VkSemaphore>(real_sem), image_count, out_pair);
+    if (!out_pair->paired || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR ||
+        res == VK_ERROR_SURFACE_LOST_KHR) {
+        needs_recreation = true;
+    }
+    return out_pair->paired && (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
+}
+
 bool Swapchain::Present() {
+    return PresentImage(image_index);
+}
+
+bool Swapchain::PresentImage(u32 index) {
+    const size_t ready_index =
+        ffxVkFrameGenerationRenderFinishedSemaphoreIndex(index, 0u, 1u);
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &present_ready[image_index],
+        .pWaitSemaphores = &present_ready[ready_index],
         .swapchainCount = 1,
         .pSwapchains = &swapchain,
-        .pImageIndices = &image_index,
+        .pImageIndices = &index,
     };
 
     vk::Result result;
@@ -234,10 +281,19 @@ void Swapchain::FindPresentMode() {
     // settings; Gow3Graphics::VsyncOnMode): on, Fifo, Fifo Relaxed or Fifo Latest Ready; off,
     // Mailbox or Immediate. A mode the driver lacks falls back to the default chain above.
     const auto& settings = Gow3Settings::Get();
+    const bool fg = settings.frame_gen && settings.frame_gen_supported;
     const bool vsync = settings.vsync;
     const auto has = [&](vk::PresentModeKHR mode) { return std::ranges::find(modes, mode) != modes.cend(); };
     vk::PresentModeKHR wanted = vk::PresentModeKHR::eFifo;
-    if (vsync) {
+    if (fg) {
+        std::vector<VkPresentModeKHR> raw_modes;
+        raw_modes.reserve(modes.size());
+        for (const auto mode : modes) {
+            raw_modes.push_back(static_cast<VkPresentModeKHR>(mode));
+        }
+        wanted = static_cast<vk::PresentModeKHR>(ffxVkFrameGenerationSelectPresentMode(
+            true, vsync, raw_modes.data(), static_cast<uint32_t>(raw_modes.size())));
+    } else if (vsync) {
         switch (settings.vsync_on_mode.load()) {
         case Gow3Graphics::FifoRelaxed: wanted = vk::PresentModeKHR::eFifoRelaxed; break;
         case Gow3Graphics::FifoLatestReady:
@@ -266,13 +322,15 @@ void Swapchain::FindPresentMode() {
         }
         std::printf("Swapchain: present modes of this display and GPU: %s\n", names.c_str());
     }
-    std::printf("Swapchain: VSync %s (%s%s)\n", vsync ? "on" : "off", vk::to_string(present_mode).c_str(),
+    std::printf("Swapchain: VSync %s%s (%s%s)\n", vsync ? "on" : "off",
+                fg ? ", FrameGen" : "", vk::to_string(present_mode).c_str(),
                 present_mode != wanted ? (", " + vk::to_string(wanted) + " unavailable").c_str() : "");
 }
 
 int Swapchain::PresentChoice() {
     const auto& settings = Gow3Settings::Get();
-    return settings.vsync ? 10 + settings.vsync_on_mode.load() : settings.vsync_off_mode.load();
+    const bool fg = settings.frame_gen && settings.frame_gen_supported;
+    return (fg ? 100 : 0) + (settings.vsync ? 10 + settings.vsync_on_mode.load() : settings.vsync_off_mode.load());
 }
 
 void Swapchain::UpdateVsync() {
@@ -327,8 +385,18 @@ void Swapchain::SetSurfaceProperties() {
                                  std::min(capabilities.maxImageExtent.height, height));
     }
 
-    // Select number of images in swap chain, we prefer one buffer in the background to work on
-    image_count = capabilities.minImageCount + 1;
+    // Select number of images in swap chain: with Frame Generation enabled we request two extra
+    // buffers so generated + real images can both be acquired while presentation holds minImageCount.
+    const bool fg = Gow3Settings::Get().frame_gen && Gow3Settings::Get().frame_gen_supported;
+    if (fg) {
+        image_count = ffxVkFrameGenerationRequestedImageCount(
+            capabilities.minImageCount, capabilities.maxImageCount, true);
+        if (image_count == 0) {
+            image_count = capabilities.minImageCount + 1;
+        }
+    } else {
+        image_count = capabilities.minImageCount + 1;
+    }
     if (capabilities.maxImageCount > 0) {
         image_count = std::min(image_count, capabilities.maxImageCount);
     }
@@ -373,11 +441,14 @@ void Swapchain::Destroy() {
 
     image_acquired.clear();
     present_ready.clear();
+    acquire_index = 0;
+    last_acquired_semaphore = nullptr;
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    image_acquired.resize(image_count);
+    const u32 acquire_count = std::max<u32>(image_count * 3u, 12u);
+    image_acquired.resize(acquire_count);
     present_ready.resize(image_count);
 
     for (vk::Semaphore& semaphore : image_acquired) {
@@ -394,10 +465,14 @@ void Swapchain::RefreshSemaphores() {
         semaphore = sem;
     }
 
-    for (u32 i = 0; i < image_count; ++i) {
+    for (u32 i = 0; i < acquire_count; ++i) {
         SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
+    }
+    for (u32 i = 0; i < image_count; ++i) {
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
+    acquire_index = 0;
+    last_acquired_semaphore = nullptr;
 }
 
 void Swapchain::SetupImages() {

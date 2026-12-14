@@ -41,6 +41,12 @@ public:
         uint64_t bytes = 0;     ///< its data bytes
     };
 
+    struct PackBuildResult {
+        bool built = false;
+        size_t entries = 0;
+        uint64_t bytes = 0;
+    };
+
     /// `directory`'s files (not its subdirectories) accepted by `filter`, in <directory>/<name>.
     BlobPack(std::filesystem::path directory, std::string name, Filter filter);
     ~BlobPack();
@@ -78,6 +84,11 @@ public:
     /// The directory's files accepted by `filter`, with size and write time, in one listing.
     static std::unordered_map<std::string, FileStamp> List(const std::filesystem::path& directory,
                                                            const Filter& filter);
+    /// Sequentially packs all matching files in `directory` into `<directory>/<name>` atomically,
+    /// placing `priority_names` first so sequential HDD warmup reads need minimum disk seeks.
+    static PackBuildResult PackDirectory(const std::filesystem::path& directory,
+                                         std::string_view name, const Filter& filter,
+                                         const std::vector<std::string>& priority_names = {});
 
 private:
     struct Mapping;

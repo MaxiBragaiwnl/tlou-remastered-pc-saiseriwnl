@@ -1,44 +1,52 @@
 <div align="center">
 
-# The Last of Us Remastered — PC Port
+# The Last of Us Remastered — PC Port *(Fork by SaiSeriwnl)*
 
-**The PS4 *The Last of Us Remastered* running natively on Windows.**
+**The PS4 *The Last of Us Remastered* running natively on Windows and Linux.**  
+*Custom optimized edition forked from [ravencaio/tlou-remastered-pc](https://github.com/ravencaio/tlou-remastered-pc).*
 
-[![Release](https://img.shields.io/github/v/release/ravencaio/tlou-remastered-pc?style=for-the-badge&color=2e7d32&label=release)](https://github.com/ravencaio/tlou-remastered-pc/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/ravencaio/tlou-remastered-pc/total?style=for-the-badge&color=1565c0)](https://github.com/ravencaio/tlou-remastered-pc/releases)
-[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/9mnjjezcNj)
+[![Release](https://img.shields.io/github/v/release/MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl?style=for-the-badge&color=2e7d32&label=release)](https://github.com/MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl/total?style=for-the-badge&color=1565c0)](https://github.com/MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl/releases)
 <br>
-![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux%20x64-0078D6?style=for-the-badge)
 ![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-555?style=for-the-badge)](LICENSE)
 
-<a href="https://recomplauncher.com/game/tlou-remastered-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
-
-[**⬇️ Download**](https://github.com/ravencaio/tlou-remastered-pc/releases/latest) ·
+[**⬇️ Releases (Windows & Linux)**](https://github.com/MaxiBragaiwnl/tlou-remastered-pc-saiseriwnl/releases/latest) ·
+[**✨ Fork Features**](#-fork-by-saiseriwnl--enhancements) ·
 [**🎮 Playing**](#-playing) ·
-[**⚠️ Known issues**](#%EF%B8%8F-known-issues) ·
 [**🛠️ Building**](#%EF%B8%8F-building) ·
-[**💬 Discord**](https://discord.gg/9mnjjezcNj)
+[**🙏 Upstream Credits**](#-credits-and-license)
 
 </div>
 
 ---
 
-Runs the PS4 **The Last of Us Remastered** (CUSA00552, with its update 1.11) natively on Windows.
+Runs the PS4 **The Last of Us Remastered** (CUSA00552, with update 1.11) natively on **Windows** and **Linux**.
 The game's own x86-64 code runs directly on the PC; a runtime supplies the PS4 system libraries,
-and a Vulkan renderer (the shadPS4 video core) executes the PS4 GPU work.
+and a Vulkan renderer (based on the shadPS4 video core) executes the PS4 GPU work.
 
 > [!IMPORTANT]
 > **No game files are in this repository.** You need your own copy of the game (the dumped
 > CUSA00552 folder, and its update). This project is not affiliated with Sony Interactive
 > Entertainment or Naughty Dog.
 
-## ❤️ Support the project
+## ✨ Fork by SaiSeriwnl — Enhancements
 
-If you enjoy the port and want to help it keep going, you can support it here. Thank you!
+This fork builds on top of **[ravencaio/tlou-remastered-pc](https://github.com/ravencaio/tlou-remastered-pc)** with cross-platform Windows & Linux usability, rendering, and latency improvements:
+
+- **NVIDIA DLSS Super Resolution & DLSS-G Frame Generation:** Optional ABI v2 DLSS bridge (`gow3_dlss.dll` / `libgow3_dlss.so`) with camera-motion matrix projection, depth copy, and low-latency pacing (`frames_queued=1`), bundled for both Windows and Linux RTX systems alongside NVIDIA's libraries (falls back cleanly to FSR 3.1 when unavailable).
+- **AMD FSR 3.1 Optical Flow & Frame Generation Pacing:** Depth-derived object motion vectors (`object_motion`) and frame-pacing guards to reduce hitch artifacts and ghosting on nearby geometry.
+- **Native-Resolution Pre-Composite UI & Intros:** HUD, weapon aiming reticle, and Sony / Naughty Dog / title splashes are isolated cleanly from temporal upscaling and Frame Generation, while 3D RCAS sharpening enhances the world without distorting menus.
+- **Modern Cross-Platform Launcher with Hardware Auto-Configuration:** Completely redesigned dark Pillow/Tkinter launcher supporting Windows and Linux, automatic CPU/RAM/GPU/VRAM detection (`vulkaninfo` / driver sysfs on Linux, Registry / Vulkan on Windows) applying optimal defaults for each system, distinctive bundled banner art (`launcher/banner.png`), 6 structured sections, and live-synced controller/overlay tools.
+- **Offline Shader Cache Precompiler (`gow3-shader-precompile`):** Multi-stage SPIR-V/pipeline cache pre-warming and sequential BlobPack generation (`shaders.pack` / `binaries.pack`) on both Windows and Linux.
+
+## ❤️ Support the Original Port Creator
+
+All foundational PS4-to-PC work belongs to **[ravencaio/tlou-remastered-pc](https://github.com/ravencaio/tlou-remastered-pc)**. Consider supporting the upstream creator:
 
 <p align="center">
-  <a href="https://patreon.com/ravencaio"><img src="https://img.shields.io/badge/Patreon-Become%20a%20patron-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon" height="36"></a>
+  <a href="https://patreon.com/ravencaio"><img src="https://img.shields.io/badge/Patreon-Support%20ravencaio-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon" height="36"></a>
   &nbsp;
   <a href="https://ko-fi.com/ravencaio"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support on Ko-fi" height="36"></a>
 </p>
@@ -222,10 +230,8 @@ the update recompiles the materials' shaders once.
 
 ### From a release
 
-Extract the zip, open `TLOU Launcher.exe`, choose the game folder under Folders
-and press Play. Nothing else needs installing. After that, a shortcut with the game's icon appears
-beside the launcher. `TLOU Game.exe` starts the game directly with the last settings selected in
-the launcher.
+- **Windows:** Extract `TLOU-Remastered-windows.zip`, open `TLOU Launcher.exe`, select your game folder (`CUSA00552`) if not detected automatically, and press Play. `TLOU Game.exe` starts the game directly using saved launcher settings.
+- **Linux:** Extract `TLOU-Remastered-linux.zip`, make sure `TLOU-Launcher` and `TLOU-Game` have execute permission (`chmod +x TLOU-Launcher TLOU-Game` if needed), and run `./TLOU-Launcher`. No Python or system library installation is required.
 
 ### From this repository
 
@@ -434,6 +440,8 @@ checkout: `python3 -m pip install --no-cache-dir --target gow3_pc/out/pydeps ice
 
 ## 🙏 Credits and license
 
+- **Original Port (`tlou-remastered-pc`):** Built by **[ravencaio](https://github.com/ravencaio/tlou-remastered-pc)** — all core PS4 runtime, game patches, and Vulkan port work originate there.
+- **SaiSeriwnl Fork Modifications:** NVIDIA DLSS-G Frame Generation integration, dual FSR/DLSS low-latency pacing refinements, UI/HUD & intro native composition isolation, offline shader cache precompiler, modern Pillow launcher UI with hardware auto-configuration, and Windows + Linux release packaging workflows.
 - The runtime comes from BilalReloaded's PS4 port runtime
   ([GitHub](https://github.com/bc160201983)), which started from FelipePrado0's
   [SpartanPort](https://github.com/FelipePrado0/SpartanPort) (gow3_pc; whose internal names, such as
@@ -446,12 +454,9 @@ checkout: `python3 -m pip install --no-cache-dir --target gow3_pc/out/pydeps ice
 - The 1 ms timer, the power throttling opt-out, the faster guest condition variables, the idle job
   worker patch's method and the package's Python copy come from BilalReloaded's
   [Uncharted: The Nathan Drake Collection port](https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port).
-- **NVIDIA DLSS:** DLAA uses NVIDIA DLSS technology through the DLSS bridge adapted from
+- **NVIDIA DLSS / DLSS-G:** Uses NVIDIA DLSS & Frame Generation technology through the DLSS bridge adapted from
   [IFreemz/shadPS4-Bloodborne-DLSS-FSR](https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR)
-  (MIT). The release package carries NVIDIA's unmodified `nvngx_dlss.dll` (DLSS SDK 310.9.16) and the
-  bridge `gow3_dlss.dll`, with NVIDIA's license under `licenses/nvidia-dlss`; a build from source gets
-  them with `tools/fetch_aa_files.sh dlss` (needs MSVC). It runs on NVIDIA RTX cards. NVIDIA, RTX and
-  DLSS are trademarks of NVIDIA Corporation.
+  (MIT). Release packages carry NVIDIA's unmodified SDK 310.9.16 runtime libraries (`nvngx_dlss.dll` / `nvngx_dlssg.dll` on Windows; `libnvidia-ngx-dlss.so.310.9.16` / `libnvidia-ngx-dlssg.so.310.9.16` on Linux) and the bridge (`gow3_dlss.dll` / `libgow3_dlss.so`), with NVIDIA's license under `licenses/nvidia-dlss`. Building from source fetches them with `tools/fetch_aa_files.sh dlss`. Runs on NVIDIA RTX GPUs (RTX 40/50 for DLSS-G). NVIDIA, RTX and DLSS are trademarks of NVIDIA Corporation.
 - AMD FSR 4: the v07 INT8 model as built by [Q2RTX](https://github.com/FireBurn/Q2RTX) from AMD's
   MIT-licensed FidelityFX SDK source.
 - **Intel XeSS:** the XeSS option follows VHXXIII's XeSS anti-aliasing for
@@ -470,8 +475,7 @@ checkout: `python3 -m pip install --no-cache-dir --target gow3_pc/out/pydeps ice
 
 <div align="center">
 
-**Enjoying the port?** Consider supporting it on
-[Patreon](https://patreon.com/ravencaio) or [Ko-fi](https://ko-fi.com/ravencaio) ·
-Join the [Discord](https://discord.gg/9mnjjezcNj)
+**Enjoying the port?** Consider supporting the original creator on
+[Patreon](https://patreon.com/ravencaio) or [Ko-fi](https://ko-fi.com/ravencaio)
 
 </div>

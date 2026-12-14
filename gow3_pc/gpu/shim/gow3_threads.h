@@ -70,6 +70,31 @@ inline void MakeBackground() {
         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
     }
 }
+
+/// Apply GOW3_GPU_THREAD_PRIORITY=above|high using permitted nice levels on Linux so GPU command
+/// and Vulkan/draw recording threads are not starved by busy guest worker threads on hybrid CPUs.
+inline void ApplyGpuThreadPriority(const char* name) {
+    const char* env = std::getenv("GOW3_GPU_THREAD_PRIORITY");
+    if (!env || !*env) {
+        return;
+    }
+    int wanted = !std::strcmp(env, "high")    ? -10
+                 : !std::strcmp(env, "above") ? -5
+                                              : 0;
+    if (wanted >= 0) {
+        return;
+    }
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NICE, &limit) == 0 && limit.rlim_cur > 0 && limit.rlim_cur <= 40) {
+        const int min_nice = 20 - static_cast<int>(limit.rlim_cur);
+        wanted = std::max(wanted, min_nice);
+    } else if (geteuid() != 0) {
+        return;
+    }
+    if (wanted < 0 && setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), wanted) == 0) {
+        std::printf("%s: priority %s (nice %d)\n", name, env, wanted);
+    }
+}
 #endif
 
 } // namespace Gow3Threads

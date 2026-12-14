@@ -37,7 +37,12 @@ struct Frame {
     u64 ready_tick;
     bool is_hdr{false};
     u8 id{};
-
+    u32 fg_width{};
+    u32 fg_height{};
+    VmaAllocation fg_allocation{};
+    vk::Image fg_image{};
+    vk::ImageView fg_image_view{};
+    bool fg_ready{false};
 };
 
 enum SchedulerType {
@@ -108,9 +113,13 @@ public:
     Frame* PrepareLastFrame();
 
 private:
-    Frame* GetRenderFrame();
+    Frame* GetRenderFrame(bool respect_queue_limit = true);
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
+    void EnsureFrameFgTarget(Frame* frame, u32 width, u32 height);
+    void DestroyFrameFgTarget(Frame* frame);
+    void PresentSlot(Frame* frame, u32 swapchain_index, vk::Semaphore image_available,
+                     bool use_interpolated, bool signal_present_done);
 
     void SetExpectedGameSize(s32 width, s32 height);
 
@@ -118,6 +127,9 @@ private:
     float expected_ratio{1920.0 / 1080.0f};
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};
+    bool fg_was_active{false};
+    std::chrono::steady_clock::time_point last_real_present{};
+    float real_frame_ms_avg{16.6f};
 
     Frontend::WindowSDL& window;
     Instance instance;

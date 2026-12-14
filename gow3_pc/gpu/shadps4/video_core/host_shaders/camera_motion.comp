@@ -106,9 +106,14 @@ void main() {
             // leaves another depth: then the camera's motion of that surface stays.
             const vec4 object_motion = texelFetch(object_tex, pixel, 0);
             const float object_z = prev_proj.y / (object_motion.a - prev_proj.x);
+            // Reject vertex-history collisions on culled/LOD-swapped distant meshes:
+            // a real object cannot jump more than ~200*(size.y/360)/max(view_z, 0.5) px vs camera.
+            const float max_obj_delta =
+                max(4.0, 200.0 * (size.y / 360.0) / max(abs(view_z), 0.5));
             if (object_motion.b > 0.99 && !any(isnan(object_motion.rg)) &&
                 !any(isinf(object_motion.rg)) &&
-                abs(object_z - view_z) <= 0.01 * abs(view_z) + 1e-3) {
+                abs(object_z - view_z) <= 0.01 * abs(view_z) + 0.003 &&
+                length(object_motion.rg - result) <= max_obj_delta) {
                 result = object_motion.rg;
             }
         }

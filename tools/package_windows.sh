@@ -34,7 +34,14 @@ mkdir -p "$stage/gow3_pc/out/pydeps" "$stage/gow3_pc/scripts" "$stage/tools" "$s
 
 # The runtime without debug information, and every DLL it loads from the CLANG64 tree.
 llvm-strip --strip-debug -o "$stage/gow3_pc/out/gow3-probe.exe" gow3_pc/out/gow3-probe.exe
-ldd gow3_pc/out/gow3-probe.exe | awk '/clang64/ {print $3}' | sort -u | while read -r dll; do
+for extra_exe in gow3-gpu-capabilities.exe gow3-shader-precompile.exe; do
+    if [[ -f gow3_pc/out/$extra_exe ]]; then
+        llvm-strip --strip-debug -o "$stage/gow3_pc/out/$extra_exe" "gow3_pc/out/$extra_exe"
+    fi
+done
+for exe_path in "$stage"/gow3_pc/out/*.exe; do
+    ldd "$exe_path" | awk '/clang64/ {print $3}'
+done | sort -u | while read -r dll; do
     cp "$dll" "$stage/gow3_pc/out/"
 done
 cp -r gow3_pc/out/pydeps/iced_x86 gow3_pc/out/pydeps/iced_x86-*.dist-info "$stage/gow3_pc/out/pydeps/"
@@ -47,8 +54,8 @@ rm -rf -- "$stage/gow3_pc/out/pydeps/iced_x86/__pycache__"   # (paths of this ma
 find "$stage/gow3_pc/out/pydeps/iced_x86" -name '*.py' -delete
 rm -f -- "$stage/gow3_pc/out/pydeps/iced_x86/_iced_x86_py.pyi"
 cp gow3_pc/scripts/*.py "$stage/gow3_pc/scripts/"
-cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py "$stage/tools/"
-cp launcher/tlou_launcher.pyw launcher/updater.py "$stage/launcher/"
+cp tools/probe_tlou.py tools/run_game.py tools/apply_update.py tools/gow3_data.py tools/tlou_render_settings.py tools/precompile_shaders.py tools/audit_shaders.py tools/tlou_find_shader.py "$stage/tools/"
+cp launcher/tlou_launcher.pyw launcher/updater.py launcher/banner.png "$stage/launcher/"
 # The starters, without the icon: the icon is the game's cover.
 bash launcher/build-starters.sh "$stage/TLOU Launcher.exe" "$stage/TLOU Game.exe"
 # The package's version: the launcher's updates (launcher/updater.py) compare it with the releases.
@@ -93,7 +100,7 @@ done
 # license ships beside the bridge's. Neither DLL needs the Visual C++ runtime. About 30 MiB of the
 # zip. Without an RTX card the menus say DLSS needs one and FSR 3.1 runs.
 bash tools/fetch_aa_files.sh dlss
-cp gow3_pc/out/gow3_dlss.dll gow3_pc/out/nvngx_dlss.dll "$stage/gow3_pc/out/"
+cp gow3_pc/out/gow3_dlss.dll gow3_pc/out/nvngx_dlss.dll gow3_pc/out/nvngx_dlssg.dll "$stage/gow3_pc/out/"
 mkdir -p "$licenses/nvidia-dlss" "$licenses/gow3-dlss-bridge"
 dlss_version=$(sed -n 's/^    version=//p' tools/fetch_aa_files.sh | head -1)   # the pinned SDK
 cp "downloads/dlss-sdk-$dlss_version/LICENSE.txt" "$licenses/nvidia-dlss/LICENSE.txt"

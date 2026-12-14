@@ -174,6 +174,7 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
+    bool offline_flatbuf{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
@@ -261,6 +262,12 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        if (offline_flatbuf) {
+            if (flattened_ud_buf.size() < srt_info.flattened_bufsize_dw) {
+                flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+            }
+            return;
+        }
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());

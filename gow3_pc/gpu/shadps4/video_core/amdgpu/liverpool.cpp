@@ -350,6 +350,7 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         Gow3Stats::gpu_thread_clock.store(static_cast<int>(clock));
     }
+    Gow3Threads::ApplyGpuThreadPriority("GPU command thread");
 #else
     Gow3Stats::gpu_thread_id.store(GetCurrentThreadId());
     Gow3Profiler::Start(GetCurrentThreadId(), "GPU command thread");

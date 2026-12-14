@@ -28,9 +28,11 @@
 // unbound for a while (shaders read 0 there) while unused arena windows are given back, instead
 // of an assertion (GitHub #174, #177: drivers that do not page, e.g. GTX 750 Ti / GT 1030).
 //
-// GOW3_LOW_VRAM=auto (default): on for discrete cards with 3 GiB or less of video memory;
-// =1: on; =0: off. The idea and several of the numbers follow the Uncharted port's small-card
-// work (b64fc69, "Keep small cards inside their video memory budget").
+// GOW3_LOW_VRAM=auto (default): on for GPUs (discrete or APU carve-out) with 3 GiB or less of
+// device-local video memory; =1: on; =0: off. Integrated GPUs sharing full system RAM (such as
+// Intel UHD on 16 GB RAM, > 3 GiB device-local) stay off unless capped at <= 3 GiB. The idea and
+// several of the numbers follow the Uncharted port's small-card work (b64fc69, "Keep small cards
+// inside their video memory budget").
 #pragma once
 
 #include <atomic>
@@ -48,6 +50,32 @@ inline std::atomic<bool> urgent{false};
 inline std::atomic<u64> failed{0}, over_budget{0}, host_buffers{0};
 } // namespace Detail
 
+inline constexpr u64 kThresholdBytes = (u64{3} << 30) + (64u << 20);
+
+struct Decision {
+    bool enabled{};
+    const char* reason{};
+};
+
+/// Evaluates whether low video memory mode should be enabled for the given heap size and override.
+inline constexpr Decision Evaluate(u64 device_local_bytes, bool integrated,
+                                   std::string_view env_override = {}) noexcept {
+    const std::string_view value = env_override.empty() ? std::string_view{"auto"} : env_override;
+    if (value == "1" || value == "on") {
+        return {true, "GOW3_LOW_VRAM=1"};
+    }
+    if (value == "0" || value == "off") {
+        return {false, "GOW3_LOW_VRAM=0"};
+    }
+    if (device_local_bytes == 0) {
+        return {false, "unknown video memory"};
+    }
+    if (device_local_bytes <= kThresholdBytes) {
+        return {true, integrated ? "integrated GPU with 3 GiB or less" : "3 GiB or less"};
+    }
+    return {false, "more than 3 GiB"};
+}
+
 /// Decides the mode once, from the largest device-local heap (Instance, before the device and
 /// the allocator are made).
 inline void Decide(u64 device_local_bytes, bool integrated) {
@@ -55,23 +83,12 @@ inline void Decide(u64 device_local_bytes, bool integrated) {
         return;
     }
     const char* env = std::getenv("GOW3_LOW_VRAM");
-    const std::string_view value = env && env[0] ? env : "auto";
-    bool on;
-    const char* why;
-    if (value == "1" || value == "on") {
-        on = true;
-        why = "GOW3_LOW_VRAM=1";
-    } else if (value == "0" || value == "off") {
-        on = false;
-        why = "GOW3_LOW_VRAM=0";
-    } else {
-        on = !integrated && device_local_bytes != 0 && device_local_bytes <= (u64{3} << 30) + (64u << 20);
-        why = integrated ? "integrated GPU" : on ? "3 GiB or less" : "more than 3 GiB";
-    }
-    Detail::state.store(on ? 1 : 0, std::memory_order_relaxed);
+    const Decision decision = Evaluate(device_local_bytes, integrated, env ? env : "");
+    Detail::state.store(decision.enabled ? 1 : 0, std::memory_order_relaxed);
     std::printf("GPU: low video memory mode %s (%llu MiB of video memory, %s; GOW3_LOW_VRAM=1/0 "
                 "forces it)\n",
-                on ? "on" : "off", static_cast<unsigned long long>(device_local_bytes >> 20), why);
+                decision.enabled ? "on" : "off",
+                static_cast<unsigned long long>(device_local_bytes >> 20), decision.reason);
     std::fflush(stdout);
 }
 

@@ -92,6 +92,36 @@ uint64_t NowStamp() {
 #endif
 }
 
+void AppendIndexRecord(std::vector<uint8_t>& index, uint64_t offset, uint64_t size,
+                       uint64_t time, uint64_t hash, std::string_view file_name) {
+    const uint64_t fields[4] = {offset, size, time, hash};
+    const auto name_size = uint16_t(std::min<size_t>(file_name.size(), 0xffff));
+    const size_t at = index.size();
+    index.resize(at + RecordFixed + name_size);
+    std::memcpy(index.data() + at, fields, sizeof(fields));
+    std::memcpy(index.data() + at + sizeof(fields), &name_size, sizeof(name_size));
+    std::memcpy(index.data() + at + RecordFixed, file_name.data(), name_size);
+}
+
+bool FinalizePackFile(std::ofstream& out, uint64_t entry_count, uint64_t index_offset,
+                      uint64_t started, const std::vector<uint8_t>& index) {
+    Header header{};
+    header.magic = PackMagic;
+    header.version = PackVersion;
+    header.entry_count = entry_count;
+    header.index_offset = index_offset;
+    header.index_size = index.size();
+    header.index_hash = XXH3_64bits(index.data(), index.size());
+    header.started = started;
+    out.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
+    out.seekp(0);
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.flush();
+    const bool written = bool(out);
+    out.close();
+    return written;
+}
+
 } // namespace
 
 struct BlobPack::Mapping {
@@ -398,15 +428,8 @@ void BlobPack::KeepLocked(std::string_view file_name, std::span<const uint8_t> b
         capture->out.reset(); // disk full or the like: abandoned at Finish
         return;
     }
-    const uint64_t fields[4] = {capture->offset, it->second.size, it->second.time,
-                                XXH3_64bits(bytes.data(), bytes.size())};
-    const auto name_size = uint16_t(std::min<size_t>(file_name.size(), 0xffff));
-    auto& index = capture->index;
-    const size_t at = index.size();
-    index.resize(at + RecordFixed + name_size);
-    std::memcpy(index.data() + at, fields, sizeof(fields));
-    std::memcpy(index.data() + at + sizeof(fields), &name_size, sizeof(name_size));
-    std::memcpy(index.data() + at + RecordFixed, file_name.data(), name_size);
+    AppendIndexRecord(capture->index, capture->offset, it->second.size, it->second.time,
+                      XXH3_64bits(bytes.data(), bytes.size()), file_name);
     capture->offset += bytes.size();
     ++capture->count;
 }
@@ -510,22 +533,8 @@ BlobPack::FinishResult BlobPack::Finish() {
         AbandonLocked();
         return result;
     }
-    Header header{};
-    header.magic = PackMagic;
-    header.version = PackVersion;
-    header.entry_count = capture->count;
-    header.index_offset = capture->offset;
-    header.index_size = capture->index.size();
-    header.index_hash = XXH3_64bits(capture->index.data(), capture->index.size());
-    header.started = capture->started;
-    auto& out = *capture->out;
-    out.write(reinterpret_cast<const char*>(capture->index.data()),
-              std::streamsize(capture->index.size()));
-    out.seekp(0);
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    out.flush();
-    const bool written = bool(out);
-    out.close();
+    const bool written = FinalizePackFile(*capture->out, capture->count, capture->offset,
+                                          capture->started, capture->index);
     const auto fresh = WithSuffix(directory / name, ".new");
     std::error_code error;
     if (written) {
@@ -539,6 +548,101 @@ BlobPack::FinishResult BlobPack::Finish() {
     result.bytes = capture->offset - sizeof(Header);
     result.built = true;
     capture.reset();
+    return result;
+}
+
+BlobPack::PackBuildResult BlobPack::PackDirectory(const std::filesystem::path& directory,
+                                                  std::string_view name, const Filter& filter,
+                                                  const std::vector<std::string>& priority_names) {
+    PackBuildResult result{};
+    if (!Enabled()) {
+        return result;
+    }
+    auto loose = List(directory, filter);
+    if (loose.empty()) {
+        return result;
+    }
+    std::vector<std::string> order;
+    order.reserve(loose.size());
+    std::unordered_set<std::string> queued;
+    queued.reserve(loose.size());
+    for (const auto& prio : priority_names) {
+        if (loose.contains(prio) && queued.insert(prio).second) {
+            order.push_back(prio);
+        }
+    }
+    std::vector<std::string> rest;
+    rest.reserve(loose.size() - order.size());
+    for (const auto& [file_name, _] : loose) {
+        if (!queued.contains(file_name)) {
+            rest.push_back(file_name);
+        }
+    }
+    std::ranges::sort(rest);
+    order.insert(order.end(), std::make_move_iterator(rest.begin()),
+                 std::make_move_iterator(rest.end()));
+
+    const auto pack_path = directory / name;
+    const auto tmp_path = WithSuffix(pack_path, ".build.tmp");
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return result;
+    }
+    const Header placeholder{};
+    out.write(reinterpret_cast<const char*>(&placeholder), sizeof(placeholder));
+
+    const uint64_t started = NowStamp();
+    std::vector<uint8_t> index;
+    std::vector<uint8_t> buf;
+    uint64_t offset = sizeof(Header);
+    uint64_t count = 0;
+    for (const auto& file_name : order) {
+        const auto& stamp = loose.at(file_name);
+        if (stamp.size == 0 || stamp.size > MaxEntryBytes ||
+            offset + stamp.size > MaxPackBytes / 2 || file_name.size() > 0xffffu) {
+            continue;
+        }
+        std::ifstream in(directory / file_name, std::ios::binary | std::ios::ate);
+        if (!in) {
+            continue;
+        }
+        const auto len = in.tellg();
+        if (len != std::streamoff(stamp.size) || !in.seekg(0)) {
+            continue;
+        }
+        buf.resize(size_t(stamp.size));
+        if (!in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size()))) {
+            continue;
+        }
+        out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+        if (!out) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return result;
+        }
+        AppendIndexRecord(index, offset, stamp.size, stamp.time, XXH3_64bits(buf.data(), buf.size()),
+                          file_name);
+        offset += stamp.size;
+        ++count;
+    }
+    if (count == 0 || !FinalizePackFile(out, count, offset, started, index)) {
+        out.close();
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return result;
+    }
+    std::error_code ec;
+    std::filesystem::remove(WithSuffix(pack_path, ".stale"), ec);
+    std::filesystem::remove(WithSuffix(pack_path, ".new"), ec);
+    std::filesystem::rename(tmp_path, pack_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return result;
+    }
+    result.built = true;
+    result.entries = size_t(count);
+    result.bytes = offset - sizeof(Header);
     return result;
 }
 

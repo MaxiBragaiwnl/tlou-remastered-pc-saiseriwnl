@@ -99,6 +99,11 @@ struct MotionVectors {
     static inline bool stencil_gate = false;
 };
 
+/// tlou: redirect pre-composite 2D UI/HUD/font draws onto an output-resolution overlay target.
+struct PreCompositeUi {
+    static inline bool enabled = false;
+};
+
 struct HwLocalRuntimeInfo {
     u32 ls_stride;
 
