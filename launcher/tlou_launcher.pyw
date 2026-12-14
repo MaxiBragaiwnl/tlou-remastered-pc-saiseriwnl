@@ -2715,18 +2715,24 @@ def discover_game_folder(folders=None, require_eboot=True):
     candidates.extend([GAME, ROOT / "CUSA00552"])
     try:
         for child in sorted(ROOT.parent.iterdir()):
-            if child.is_dir():
-                cand = child / "CUSA00552"
-                if cand.is_dir() and cand not in candidates:
-                    candidates.append(cand)
+            try:
+                if child.is_dir():
+                    cand = child / "CUSA00552"
+                    if cand.is_dir() and cand not in candidates:
+                        candidates.append(cand)
+            except OSError:
+                continue
     except OSError:
         pass
     for cand in candidates:
-        if require_eboot:
-            if (cand / "eboot.bin").is_file():
+        try:
+            if require_eboot:
+                if (cand / "eboot.bin").is_file():
+                    return cand
+            elif any((cand / rel).is_file() for rel in ART) or (cand / GAME_ICON).is_file():
                 return cand
-        elif any((cand / rel).is_file() for rel in ART) or (cand / GAME_ICON).is_file():
-            return cand
+        except OSError:
+            continue
     return None
 
 

@@ -161,8 +161,11 @@ def default_game_dir() -> Path:
     except OSError:
         pass
     for candidate in candidates:
-        if (candidate / "eboot.bin").is_file() or candidate.is_dir():
-            return candidate
+        try:
+            if (candidate / "eboot.bin").is_file() or candidate.is_dir():
+                return candidate
+        except OSError:
+            continue
     return root.parent / "CUSA00552"
 
 
