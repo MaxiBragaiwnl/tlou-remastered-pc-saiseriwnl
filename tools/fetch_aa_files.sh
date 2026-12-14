@@ -20,7 +20,11 @@ want=${*:-dlss fsr4}
 fetch() {  # fetch URL FILE: downloads once, through a .part file
     [[ -s $2 ]] && return 0
     mkdir -p -- "$(dirname -- "$2")"
-    curl -fsSL --retry 3 -o "$2.part" "$1"
+    local curl_bin=curl
+    if [[ $(uname -s) == MINGW* || $(uname -s) == MSYS* ]] && [[ -x /c/Windows/System32/curl.exe ]]; then
+        curl_bin=/c/Windows/System32/curl.exe
+    fi
+    "$curl_bin" -fsSL --retry 3 -o "$2.part" "$1"
     mv -- "$2.part" "$2"
 }
 

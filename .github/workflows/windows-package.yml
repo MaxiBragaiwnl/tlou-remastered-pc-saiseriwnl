@@ -131,6 +131,38 @@ jobs:
           cd dist/TLOU-Remastered-windows
           ./python/python.exe -c "import tkinter, PIL.Image, sqlite3, ssl; PIL.Image.open('launcher/banner.png').verify(); print('Windows bundled python ok')"
           PYTHONPATH="$PWD/gow3_pc/out/pydeps" ./python/python.exe -c "import iced_x86; print('iced_x86 ok')"
+          ./python/python.exe tools/run_game.py --help > /dev/null
+          ./python/python.exe tools/audit_shaders.py --help > /dev/null
+          ./python/python.exe tools/precompile_shaders.py --help > /dev/null
+          ./gow3_pc/out/gow3-shader-precompile.exe --help > /dev/null
+          ./python/python.exe - <<'PY'
+          import importlib.machinery, importlib.util, sys
+          loader = importlib.machinery.SourceFileLoader("tlou_launcher", "launcher/tlou_launcher.pyw")
+          spec = importlib.util.spec_from_loader("tlou_launcher", loader)
+          mod = importlib.util.module_from_spec(spec)
+          sys.path.insert(0, "launcher")
+          loader.exec_module(mod)
+          hw = mod.detect_hardware_profile()
+          print("Windows HW detect:", hw)
+          try:
+              app = mod.Launcher(None)
+              app.update()
+              for tab in ("overview", "video", "performance", "controls", "folders", "about"):
+                  app._switch_tab(tab)
+                  app.update()
+              app.open_controls()
+              app.open_debug()
+              app.open_folders()
+              app.apply_hardware_config()
+              app.update()
+              print("Windows GUI smoke OK:", app.title(), "VERSION=", mod.updater.version_text(mod.updater.installed_version(mod.ROOT)))
+              app.destroy()
+          except Exception as exc:
+              if "no display" in str(exc).lower() or "tcl" in exc.__class__.__name__.lower():
+                  print("Headless runner note:", exc)
+              else:
+                  raise
+          PY
 
       - name: Upload Windows build artifact
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && hashFiles('dist/TLOU-Remastered-windows.zip') != '' }}

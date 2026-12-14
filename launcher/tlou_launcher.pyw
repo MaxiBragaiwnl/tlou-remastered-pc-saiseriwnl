@@ -4040,13 +4040,16 @@ def detect_hardware_profile():
                                 raw_m = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")[0]
                                 if isinstance(raw_m, int):
                                     vram_b = raw_m
+                                elif isinstance(raw_m, (bytes, bytearray)) and len(raw_m) >= 4:
+                                    vram_b = int.from_bytes(raw_m[:8], "little")
                             except OSError:
                                 pass
                             dl = desc.lower()
                             vendor = "nvidia" if "nvidia" in dl or "geforce" in dl or "quadro" in dl else (
                                 "amd" if "amd" in dl or "radeon" in dl else ("intel" if "intel" in dl else "other")
                             )
-                            dev_type = "integrated" if any(t in dl for t in ("uhd", "iris", "hd graphics", "vega", "radeon(tm) graphics")) else "discrete"
+                            is_intel_igpu = "intel" in dl and "arc" not in dl
+                            dev_type = "integrated" if (is_intel_igpu or any(t in dl for t in ("uhd", "iris", "hd graphics", "vega", "radeon(tm) graphics"))) else "discrete"
                             gpus.append({
                                 "name": desc, "vendor": vendor, "device_type": dev_type,
                                 "vram_gb": round(vram_b / (1024 ** 3), 1) if vram_b > 0 else 0.0,
