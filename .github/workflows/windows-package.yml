@@ -28,12 +28,25 @@ jobs:
       TAG: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
       ASSET: dist/TLOU-Remastered-windows.zip
     steps:
-      - name: Check out source & submodules
+      - name: Enable long paths for Git on Windows
+        shell: bash
+        run: git config --system core.longpaths true || true
+
+      - name: Check out source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
-          submodules: recursive
+          submodules: false
           fetch-depth: 1
+
+      - name: Check out submodules (longpaths enabled)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --local core.longpaths true
+          git -c core.longpaths=true submodule sync --recursive
+          git -c core.longpaths=true submodule update --init --recursive --depth 1
+          git -C gow3_pc/gpu/third_party/fsr-vulkan config --local core.longpaths true
 
       - name: Set up Windows CPython + Pillow + iced-x86
         uses: actions/setup-python@v5
@@ -83,6 +96,7 @@ jobs:
           GOW3_PGO: off
         run: |
           set -euo pipefail
+          git config --global core.longpaths true || true
           export PYTHON="$(cygpath -u "$PYTHON_HOME")/python.exe"
           bash gow3_pc/build.sh
           bash tools/package_windows.sh --no-build

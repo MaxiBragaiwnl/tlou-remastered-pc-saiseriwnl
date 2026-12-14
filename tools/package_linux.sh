@@ -121,17 +121,17 @@ fi
 max_glibc=${GOW3_MAX_GLIBC:-2.39}
 # glibc 2.43/2.44 versioned sqrtf, atan2f, sinh, ... anew: those requirements point back to
 # the original math functions, which every glibc has (tools/glibc_floor.py).
-find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe \) -print0 |
+find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe -o -name gow3-shader-precompile \) -print0 |
     xargs -0 python3 -I tools/glibc_floor.py "$max_glibc"
 # The oldest glibc the package runs on: the highest GLIBC_ symbol version any shipped program
 # or library asks for.
-glibc=$(find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe \) -exec objdump -T {} + 2>/dev/null |
+glibc=$(find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe -o -name gow3-shader-precompile \) -exec objdump -T {} + 2>/dev/null |
     grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
 echo "Needs glibc $glibc or newer"
 if [[ $(printf '%s\n%s\n' "$glibc" "$max_glibc" | sort -V | tail -1) != "$max_glibc" ]]; then
     echo "The package needs glibc $glibc, newer than $max_glibc: it would not start on older systems" >&2
     # Which file asks for which newer symbol.
-    find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe \) | while read -r elf; do
+    find "$stage/gow3_pc/out" -type f \( -name '*.so*' -o -name gow3-probe -o -name gow3-shader-precompile \) | while read -r elf; do
         objdump -T "$elf" 2>/dev/null | awk -v f="${elf##*/}" -v max="$max_glibc" '
             match($0, /GLIBC_[0-9.]+/) {
                 v = substr($0, RSTART + 6, RLENGTH - 6); split(v, a, "."); split(max, b, ".")

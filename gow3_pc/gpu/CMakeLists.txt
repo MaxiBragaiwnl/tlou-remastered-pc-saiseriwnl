@@ -529,4 +529,7 @@ if (WIN32)
 else()
     set_target_properties(gow3-shader-precompile PROPERTIES
         BUILD_RPATH "$ORIGIN;$ORIGIN/gpu")
+    if (GOW3_PORTABLE)
+        target_link_options(gow3-shader-precompile PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+    endif()
 endif()
