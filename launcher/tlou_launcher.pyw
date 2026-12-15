@@ -4601,7 +4601,7 @@ def tk_ui_font_family():
 
 
 def ui_tk_font(size=10, weight="regular", scale=1.0, underline=False):
-    sz = max(7, round(size * max(0.80, min(1.65, scale))))
+    sz = max(7, round(size * max(0.80, min(1.85, scale))))
     styles = []
     if weight in ("bold", "semibold"):
         styles.append("bold")
@@ -4609,6 +4609,16 @@ def ui_tk_font(size=10, weight="regular", scale=1.0, underline=False):
         styles.append("underline")
     fam = tk_ui_font_family()
     return (fam, sz, *styles) if styles else (fam, sz)
+
+
+def _blend_hex(hex_a, hex_b, t):
+    """Linear RGB blend between two #rrggbb hex colors for smooth UI transitions."""
+    t = max(0.0, min(1.0, float(t)))
+    a = hex_a.lstrip("#")
+    b = hex_b.lstrip("#")
+    r0, g0, b0 = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+    r1, g1, b1 = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+    return f"#{round(r0 + (r1 - r0) * t):02x}{round(g0 + (g1 - g0) * t):02x}{round(b0 + (b1 - b0) * t):02x}"
 
 
 class FontEngine:
@@ -4622,6 +4632,8 @@ class FontEngine:
         self.paths = {}
         self._fonts = {}
         self._photos = {}
+        self._art_cache = {}
+        self._toggle_cache = {}
         try:
             self.has_tk_ttf = len(tkfont.families()) > 4
         except (tk.TclError, RuntimeError):
@@ -4698,7 +4710,7 @@ class FontEngine:
     def scaled(self, size, cap=1.80):
         return max(8, round(size * max(0.80, min(cap, self.scale))))
 
-    def tk_font(self, size=10, weight="regular", underline=False, cap=1.60):
+    def tk_font(self, size=10, weight="regular", underline=False, cap=1.90):
         return ui_tk_font(size, weight=weight, scale=max(0.80, min(cap, self.scale)), underline=underline)
 
     def font(self, weight="regular", size=13):
@@ -4782,21 +4794,23 @@ class FontEngine:
         out = im.resize((bw, bh), self.Image.LANCZOS)
         return self.ImageTk.PhotoImage(out)
 
-    def sidebar_item_photo(self, width, height, icon_kind, label, active, hover, outer_bg=SIDEBAR_BG):
+    def sidebar_item_photo(self, width, height, icon_kind, label, active, hover, outer_bg=SIDEBAR_BG, hover_t=None):
         scale = 2
         s_ui = max(0.85, min(1.38, self.scale))
         sw, sh = width * scale, height * scale
         im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
         draw = self.ImageDraw.Draw(im)
+        ht = (1.0 if hover else 0.0) if hover_t is None else max(0.0, min(1.0, float(hover_t)))
         if active:
+            fill_c = _blend_hex("#1a2232", "#202a3e", ht * 0.65)
             draw.rounded_rectangle((2, 2, sw - 4, sh - 4), radius=10 * scale,
-                                   fill=self.rgba("#1a2232"), outline=self.rgba("#2f3b52"), width=2)
+                                   fill=self.rgba(fill_c), outline=self.rgba("#2f3b52"), width=2)
             draw.rounded_rectangle((2, 10 * scale, 5 * scale, sh - 10 * scale), radius=3,
                                    fill=self.rgba(ACCENT))
-        elif hover:
+        elif ht > 0.02:
             draw.rounded_rectangle((2, 2, sw - 4, sh - 4), radius=10 * scale,
-                                   fill=self.rgba("#141925"))
-        col = self.rgba(ACCENT if active else (TEXT if hover else MUTED))
+                                   fill=self.rgba(_blend_hex(outer_bg, "#141925", ht)))
+        col = self.rgba(ACCENT if active else _blend_hex(MUTED, TEXT, ht))
         ix, iy = round(20 * scale * min(1.25, s_ui)), sh // 2
         s = round(7 * scale * min(1.25, s_ui))
         if icon_kind == "home":
@@ -4825,23 +4839,37 @@ class FontEngine:
         fnt = self.font("semibold" if active else "regular", 13 * scale)
         bbox = draw.textbbox((0, 0), label, font=fnt)
         ty = (sh - (bbox[3] - bbox[1])) / 2 - bbox[1]
-        draw.text((round(38 * scale * min(1.25, s_ui)), ty), label, font=fnt, fill=self.rgba(TEXT if (active or hover) else MUTED))
+        txt_col = TEXT if active else _blend_hex(MUTED, TEXT, ht)
+        draw.text((round(38 * scale * min(1.25, s_ui)), ty), label, font=fnt, fill=self.rgba(txt_col))
         return self.ImageTk.PhotoImage(im.resize((width, height), self.Image.LANCZOS))
 
-    def toggle_photo(self, value, width=44, height=24, bg=CARD_BG):
+    def toggle_photo(self, value, width=None, height=None, bg=CARD_BG, pos=None):
+        s_tog = max(0.90, min(1.50, self.scale))
+        w = round((width or 46) * s_tog) if width is None else width
+        h = round((height or 25) * s_tog) if height is None else height
+        p = (1.0 if value else 0.0) if pos is None else max(0.0, min(1.0, float(pos)))
+        cache_key = (w, h, bg, round(p, 2))
+        cached = self._toggle_cache.get(cache_key)
+        if cached is not None:
+            return cached
         scale = 2
-        sw, sh = width * scale, height * scale
+        sw, sh = w * scale, h * scale
         im = self.Image.new("RGBA", (sw, sh), self.rgba(bg))
         draw = self.ImageDraw.Draw(im)
         r = sh // 2 - 2
-        track = self.rgba(ACCENT) if value else self.rgba("#242c3d")
-        border = self.rgba(ACCENT_HOT) if value else self.rgba("#3a465e")
+        track = self.rgba(_blend_hex("#242c3d", ACCENT, p))
+        border = self.rgba(_blend_hex("#3a465e", ACCENT_HOT, p))
         draw.rounded_rectangle((2, 2, sw - 3, sh - 3), radius=r, fill=track, outline=border, width=2)
-        pad = 6
+        pad = round(6 * min(1.3, s_tog))
         diam = sh - pad * 2
-        kx = (sw - pad - diam) if value else pad
-        draw.ellipse((kx, pad, kx + diam, pad + diam), fill=self.rgba("#0b0d12" if value else "#e2e8f0"))
-        return self.ImageTk.PhotoImage(im.resize((width, height), self.Image.LANCZOS))
+        kx = pad + (sw - pad * 2 - diam) * p
+        knob = self.rgba(_blend_hex("#e2e8f0", "#0b0d12", p))
+        draw.ellipse((kx, pad, kx + diam, pad + diam), fill=knob)
+        photo = self.ImageTk.PhotoImage(im.resize((w, h), self.Image.LANCZOS))
+        if len(self._toggle_cache) > 128:
+            self._toggle_cache.clear()
+        self._toggle_cache[cache_key] = photo
+        return photo
 
     def logo_badge_photo(self, game_dir, size=42, bg=SIDEBAR_BG):
         scale = 2
@@ -4850,7 +4878,12 @@ class FontEngine:
         icon_path = Path(game_dir) / GAME_ICON if game_dir else None
         if icon_path and icon_path.is_file():
             try:
-                src = self.Image.open(icon_path).convert("RGBA").resize((ss, ss), self.Image.LANCZOS)
+                key = str(icon_path)
+                base_src = self._art_cache.get(key)
+                if base_src is None:
+                    base_src = self.Image.open(icon_path).convert("RGBA")
+                    self._art_cache[key] = base_src
+                src = base_src.resize((ss, ss), self.Image.LANCZOS)
                 mask = self.Image.new("L", (ss, ss), 0)
                 self.ImageDraw.Draw(mask).rounded_rectangle((0, 0, ss - 1, ss - 1), radius=10 * scale, fill=255)
                 im.paste(src, (0, 0), mask)
@@ -4882,34 +4915,38 @@ class FontEngine:
             art_path = next((f / p for f in candidates if f for p in ART if (f / p).is_file()), None)
         if art_path is not None:
             try:
-                art = self.Image.open(art_path).convert("RGBA")
-                scale = max(width / art.width, height / art.height)
-                aw, ah = max(width, round(art.width * scale)), max(height, round(art.height * scale))
-                art = art.resize((aw, ah), self.Image.LANCZOS)
+                key = str(art_path)
+                raw_art = self._art_cache.get(key)
+                if raw_art is None:
+                    raw_art = self.Image.open(art_path).convert("RGBA")
+                    self._art_cache[key] = raw_art
+                scale = max(width / raw_art.width, height / raw_art.height)
+                aw, ah = max(width, round(raw_art.width * scale)), max(height, round(raw_art.height * scale))
+                art = raw_art.resize((aw, ah), self.Image.BILINEAR)
                 top = int((ah - height) * 0.52) if art_path == LAUNCHER_BANNER else (ah - height) // 2
                 art = art.crop((aw - width, top, aw, top + height))
-                grad = self.Image.new("RGBA", (width, height), (0, 0, 0, 0))
-                gd = self.ImageDraw.Draw(grad)
-                for x in range(width):
-                    t = max(0.0, min(1.0, (x - width * 0.14) / (width * 0.56)))
-                    alpha = int(242 * (1.0 - t) + 28 * t)
-                    gd.line((x, 0, x, height), fill=(11, 14, 21, alpha))
-                for y in range(height):
-                    if y > height - 42:
-                        fade = int(220 * (y - (height - 42)) / 42)
-                        gd.line((0, y, width, y), fill=(10, 12, 16, fade))
-                im = self.Image.alpha_composite(art, grad)
+                h_strip = self.Image.new("RGBA", (width, 1), (0, 0, 0, 0))
+                h_strip.putdata([
+                    (11, 14, 21, int(242 * (1.0 - max(0.0, min(1.0, (x - width * 0.14) / (width * 0.56))))
+                                     + 28 * max(0.0, min(1.0, (x - width * 0.14) / (width * 0.56)))))
+                    for x in range(width)
+                ])
+                im = self.Image.alpha_composite(art, h_strip.resize((width, height), self.Image.NEAREST))
+                fade_h = min(42, height)
+                v_strip = self.Image.new("RGBA", (1, fade_h), (0, 0, 0, 0))
+                v_strip.putdata([(10, 12, 16, int(220 * y / max(1, fade_h))) for y in range(fade_h)])
+                bot_full = self.Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                bot_full.paste(v_strip.resize((width, fade_h), self.Image.NEAREST), (0, height - fade_h))
+                im = self.Image.alpha_composite(im, bot_full)
             except Exception:
                 pass
         else:
-            gd = self.ImageDraw.Draw(im)
-            for x in range(0, width, 3):
-                glow = max(0, int(26 * (1.0 - abs(x - width * 0.78) / (width * 0.42))))
-                gd.line((x, 0, x + 2, height), fill=(224, 159, 62, glow), width=3)
-            for y in range(height):
-                if y > height - 32:
-                    fade = int(220 * (y - (height - 32)) / 32)
-                    gd.line((0, y, width, y), fill=(10, 12, 16, fade))
+            s_strip = self.Image.new("RGBA", (width, 1), (0, 0, 0, 0))
+            s_strip.putdata([
+                (224, 159, 62, max(0, int(26 * (1.0 - abs(x - width * 0.78) / (width * 0.42)))))
+                for x in range(width)
+            ])
+            im = self.Image.alpha_composite(im, s_strip.resize((width, height), self.Image.NEAREST))
         draw = self.ImageDraw.Draw(im)
         draw.line((0, height - 1, width, height - 1), fill=self.rgba(BORDER), width=1)
         s_ui = max(0.85, min(1.38, self.scale))
@@ -5001,21 +5038,34 @@ class ModernButton(tk.Label):
         self._radius = radius
         self._state = "normal"
         self._hover = False
+        self._hover_t = 0.0
+        self._hover_job = None
         super().__init__(parent, bg=outer_bg, bd=0, highlightthickness=0, cursor="hand2")
         self._draw()
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, event):
+        if event.widget is self and self._hover_job is not None:
+            try:
+                self.after_cancel(self._hover_job)
+            except tk.TclError:
+                pass
+            self._hover_job = None
 
     def _draw(self):
         if self._state == "disabled":
             bg, fg, border = DISABLED, SUBTLE, BORDER
             super().configure(cursor="")
-        elif self._hover:
-            bg, fg, border = self._hover_bg, self._active_fg, (ACCENT_HOT if self._bg == ACCENT else "#3a4761")
-            super().configure(cursor="hand2")
         else:
-            bg, fg, border = self._bg, self._fg, self._border
+            base_border = ACCENT_HOT if self._bg == ACCENT else self._border
+            hover_border = ACCENT_HOT if self._bg == ACCENT else "#475878"
+            t = self._hover_t
+            bg = _blend_hex(self._bg, self._hover_bg, t)
+            fg = _blend_hex(self._fg, self._active_fg, t)
+            border = _blend_hex(base_border, hover_border, t)
             super().configure(cursor="hand2")
         if self.engine and self.engine.pil:
             self._img = self.engine.pill_button_photo(
@@ -5028,13 +5078,30 @@ class ModernButton(tk.Label):
             super().configure(image="", text=self._text, bg=bg, fg=fg, padx=12, pady=6,
                               font=ui_tk_font(sz, weight="semibold"))
 
+    def _animate_hover(self):
+        self._hover_job = None
+        if not self.winfo_exists():
+            return
+        target = 1.0 if (self._hover and self._state != "disabled") else 0.0
+        diff = target - self._hover_t
+        if abs(diff) <= 0.12:
+            self._hover_t = target
+            self._draw()
+            return
+        self._hover_t += (0.25 if diff > 0 else -0.25)
+        self._hover_t = max(0.0, min(1.0, self._hover_t))
+        self._draw()
+        self._hover_job = self.after(16, self._animate_hover)
+
     def _on_enter(self, _):
         self._hover = True
-        self._draw()
+        if self._hover_job is None:
+            self._hover_job = self.after(16, self._animate_hover)
 
     def _on_leave(self, _):
         self._hover = False
-        self._draw()
+        if self._hover_job is None:
+            self._hover_job = self.after(16, self._animate_hover)
 
     def _on_click(self, e):
         if self._state != "disabled" and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
@@ -5068,7 +5135,7 @@ class ModernButton(tk.Label):
 
 
 class ModernToggle(tk.Frame):
-    """Sleek pill toggle switch synchronized cleanly with a BooleanVar."""
+    """Sleek pill toggle switch with smooth glide transition synchronized cleanly with a BooleanVar."""
 
     def __init__(self, parent, engine, text, variable, command=None, bg=CARD_BG, info_cb=None, wrap=300):
         super().__init__(parent, bg=bg)
@@ -5076,11 +5143,13 @@ class ModernToggle(tk.Frame):
         self.variable = variable
         self.command = command
         self._bg = bg
+        self._pos = 1.0 if bool(variable.get()) else 0.0
+        self._anim_job = None
         self.columnconfigure(0, weight=1)
 
         left = tk.Frame(self, bg=bg)
         left.grid(row=0, column=0, sticky="w")
-        self.label = CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=12, wrap=wrap)
+        self.label = CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=14, wrap=wrap)
         self.label.pack(side="left", anchor="w")
         self.label.configure(cursor="hand2")
         self.label.bind("<Button-1>", lambda _: self.toggle())
@@ -5088,36 +5157,63 @@ class ModernToggle(tk.Frame):
             info_cb(left).pack(side="left", padx=(6, 0))
 
         self.pill = tk.Label(self, bg=bg, bd=0, highlightthickness=0, cursor="hand2")
-        self.pill.grid(row=0, column=1, sticky="e", padx=(10, 0))
+        self.pill.grid(row=0, column=1, sticky="e", padx=(12, 0))
         self.pill.bind("<Button-1>", lambda _: self.toggle())
 
         self._trace_id = self.variable.trace_add("write", lambda *_: self._refresh())
         self.bind("<Destroy>", self._cleanup, add="+")
-        self._refresh()
+        self._draw_pos(self._pos)
 
     def _cleanup(self, event):
-        if event.widget is self and self._trace_id:
-            try:
-                self.variable.trace_remove("write", self._trace_id)
-            except tk.TclError:
-                pass
-            self._trace_id = None
+        if event.widget is self:
+            if self._anim_job is not None:
+                try:
+                    self.after_cancel(self._anim_job)
+                except tk.TclError:
+                    pass
+                self._anim_job = None
+            if self._trace_id:
+                try:
+                    self.variable.trace_remove("write", self._trace_id)
+                except tk.TclError:
+                    pass
+                self._trace_id = None
 
     def toggle(self):
         self.variable.set(not bool(self.variable.get()))
         if self.command:
             self.command()
 
-    def _refresh(self):
+    def _draw_pos(self, pos):
         if not self.winfo_exists():
             return
-        val = bool(self.variable.get())
+        val = pos >= 0.5
         if self.engine and self.engine.pil:
-            self._pill_img = self.engine.toggle_photo(val, bg=self._bg)
+            self._pill_img = self.engine.toggle_photo(val, bg=self._bg, pos=pos)
             self.pill.configure(image=self._pill_img, text="")
         else:
             self.pill.configure(image="", text="ON" if val else "OFF",
                                 bg=ACCENT if val else BORDER, fg=BG if val else MUTED, padx=8, pady=2)
+
+    def _animate(self):
+        self._anim_job = None
+        if not self.winfo_exists():
+            return
+        target = 1.0 if bool(self.variable.get()) else 0.0
+        diff = target - self._pos
+        if abs(diff) <= 0.08:
+            self._pos = target
+            self._draw_pos(self._pos)
+            return
+        self._pos += diff * 0.42
+        self._draw_pos(self._pos)
+        self._anim_job = self.after(15, self._animate)
+
+    def _refresh(self):
+        if not self.winfo_exists():
+            return
+        if self._anim_job is None:
+            self._anim_job = self.after(15, self._animate)
 
 
 class ModernSlider(tk.Frame):
@@ -5131,22 +5227,22 @@ class ModernSlider(tk.Frame):
         self.lo, self.hi, self.step, self.suffix = lo, hi, step, suffix
         self.command = command
         self._bg = bg
-        self._tw = engine.scaled(track_w, 1.38) if engine else track_w
-        self._ch = engine.scaled(22, 1.35) if engine else 22
+        self._tw = engine.scaled(track_w, 1.50) if engine else track_w
+        self._ch = engine.scaled(24, 1.40) if engine else 24
         self._pending = None
         self._dragging = False
         self.columnconfigure(0, weight=1)
 
         top = tk.Frame(self, bg=bg)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 3))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         top.columnconfigure(0, weight=1)
         left = tk.Frame(top, bg=bg)
         left.grid(row=0, column=0, sticky="w")
-        CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=12).pack(side="left")
+        CrispLabel(left, engine, text=text, bg=bg, fg=TEXT, size=14).pack(side="left")
         if info_cb is not None:
             info_cb(left).pack(side="left", padx=(6, 0))
         self.readout = CrispLabel(top, engine, text=f"{variable.get()}{suffix}", bg=bg, fg=ACCENT,
-                                  weight="semibold", size=12, align="right")
+                                  weight="semibold", size=14, align="right")
         self.readout.grid(row=0, column=1, sticky="e")
 
         self.canvas = tk.Canvas(self, width=self._tw, height=self._ch, bg=bg, highlightthickness=0, cursor="hand2")
@@ -5232,24 +5328,53 @@ class ModernSlider(tk.Frame):
 
 
 class ModernProgressBar(tk.Frame):
-    """Sleek rounded canvas progress bar matching ModernSlider styling."""
+    """Sleek rounded canvas progress bar with smooth animated fill easing."""
 
     def __init__(self, parent, engine, bg=CARD_BG, height=10):
         super().__init__(parent, bg=bg)
         self.engine = engine
         self._bg = bg
         self._fraction = 0.0
+        self._target_fraction = 0.0
         self._color = ACCENT
+        self._anim_job = None
         h = max(8, engine.scaled(height) if engine else height)
         self.canvas = tk.Canvas(self, height=h, bg=bg, bd=0, highlightthickness=0)
         self.canvas.pack(fill="x", expand=True)
         self.canvas.bind("<Configure>", lambda _: self._draw())
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self.after_idle(self._draw)
 
+    def _on_destroy(self, event):
+        if event.widget is self and self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except tk.TclError:
+                pass
+            self._anim_job = None
+
     def set_progress(self, fraction, color=ACCENT):
-        self._fraction = max(0.0, min(1.0, float(fraction)))
+        self._target_fraction = max(0.0, min(1.0, float(fraction)))
         self._color = color
+        if self._target_fraction <= 0.01 or self._target_fraction < self._fraction:
+            self._fraction = self._target_fraction
+            self._draw()
+            return
+        if self._anim_job is None:
+            self._anim_job = self.after(16, self._step)
+
+    def _step(self):
+        self._anim_job = None
+        if not self.winfo_exists():
+            return
+        diff = self._target_fraction - self._fraction
+        if abs(diff) <= 0.008:
+            self._fraction = self._target_fraction
+            self._draw()
+            return
+        self._fraction += diff * 0.35
         self._draw()
+        self._anim_job = self.after(16, self._step)
 
     def _draw(self):
         c = self.canvas
@@ -5307,6 +5432,15 @@ class Launcher(tk.Tk):
         self._hero_w = 946
         self._hero_resize_job = None
         self._scale_resize_job = None
+        self._tab_anim_job = None
+        self._idle_prebuild_job = None
+        self._shell = None
+        self._theme_ready = False
+        self._cmb_tk_font = None
+        self._sidebar_cmb_font = None
+        self._lst_tk_font = None
+        self._tab_builders = {}
+        self._last_root_size = (self.WIDTH, self.HEIGHT)
         self._update_prompted = False
         self._check_updates_busy = False
         self._precompile_busy = False
@@ -5336,9 +5470,30 @@ class Launcher(tk.Tk):
             self._auto_configure_initial()
         self.build()
         self.refresh()
+        self._bind_wheel_once()
         self.bind("<Configure>", self._on_root_configure)
         self.after(3000, lambda: threading.Thread(target=updater.cleanup, args=(ROOT,), daemon=True).start())
         self.after(900, lambda: self.check_updates(prompt_user=bool(self.auto_update_check.get())))
+
+    def _bind_wheel_once(self):
+        def _on_wheel(event):
+            canvas = getattr(self, "content_canvas", None)
+            if canvas is None or not canvas.winfo_exists():
+                return
+            w = self.winfo_containing(event.x_root, event.y_root)
+            if w is not None and w.winfo_toplevel() is not self:
+                return
+            if getattr(event, "num", None) == 4:
+                delta = -2
+            elif getattr(event, "num", None) == 5:
+                delta = 2
+            else:
+                delta = -1 if event.delta > 0 else 1
+            canvas.yview_scroll(delta, "units")
+
+        self.bind("<MouseWheel>", _on_wheel)
+        self.bind("<Button-4>", _on_wheel)
+        self.bind("<Button-5>", _on_wheel)
 
     def _compute_ui_scale(self, width=None, height=None):
         base = max(85, min(150, int(getattr(self, "ui_font_scale_val", 100)))) / 100.0
@@ -5360,21 +5515,25 @@ class Launcher(tk.Tk):
     def _on_root_configure(self, event):
         if event.widget is not self or not self.winfo_exists():
             return
+        cur_sz = (event.width, event.height)
+        if cur_sz == getattr(self, "_last_root_size", None):
+            return
+        self._last_root_size = cur_sz
         target = self._compute_ui_scale(event.width, event.height)
-        if abs(target - self.fonts.scale) >= 0.03:
+        if abs(target - self.fonts.scale) >= 0.04:
             if self._scale_resize_job is not None:
                 try:
                     self.after_cancel(self._scale_resize_job)
                 except tk.TclError:
                     pass
-            self._scale_resize_job = self.after(140, self._apply_responsive_scale)
+            self._scale_resize_job = self.after(160, self._apply_responsive_scale)
 
     def _apply_responsive_scale(self):
         self._scale_resize_job = None
         if not self.winfo_exists():
             return
         target = self._compute_ui_scale()
-        if abs(target - self.fonts.scale) < 0.03:
+        if abs(target - self.fonts.scale) < 0.04:
             return
         frac = 0.0
         if hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
@@ -5383,12 +5542,7 @@ class Launcher(tk.Tk):
             except tk.TclError:
                 pass
         self.fonts.scale = target
-        self.build()
-        if frac > 0.0 and hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
-            try:
-                self.content_canvas.yview_moveto(frac)
-            except tk.TclError:
-                pass
+        self.build(scroll_frac=frac)
 
     def _on_ui_font_scale_changed(self):
         self.ui_font_scale_val = max(85, min(150, int(self.ui_font_scale.get())))
@@ -5402,12 +5556,7 @@ class Launcher(tk.Tk):
                 except tk.TclError:
                     pass
             self.fonts.scale = target
-            self.build()
-            if frac > 0.0 and hasattr(self, "content_canvas") and self.content_canvas.winfo_exists():
-                try:
-                    self.content_canvas.yview_moveto(frac)
-                except tk.TclError:
-                    pass
+            self.build(scroll_frac=frac)
 
     def set_icon(self):
         """The window's icon, also for the windows opened from this one."""
@@ -5584,29 +5733,65 @@ class Launcher(tk.Tk):
         self.auto_update_check = tk.BooleanVar(value=read_auto_update_check())
         self.saving_blocked = False
 
-    def build(self):
-        """Modern responsive shell: sidebar rail, hero banner, 7 tabs & sticky CTA."""
-        for child in self.winfo_children():
-            if child not in (self.debug_window, self.folders_window, self.controls_window,
-                             self.post_window, self.light_window):
-                child.destroy()
+    def _cancel_build_jobs(self):
+        for attr in ("_hero_resize_job", "_tab_anim_job", "_idle_prebuild_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
+    def _ensure_tab(self, tab_id):
+        if tab_id not in self._tab_frames:
+            builder = self._tab_builders.get(tab_id)
+            if builder is not None:
+                self._tab_frames[tab_id] = builder()
+        return self._tab_frames.get(tab_id)
+
+    def _schedule_tab_prewarm(self):
+        def _step():
+            self._idle_prebuild_job = None
+            if not self.winfo_exists():
+                return
+            for tid in self._tab_builders:
+                if tid not in self._tab_frames:
+                    self._ensure_tab(tid)
+                    self._idle_prebuild_job = self.after(45, _step)
+                    return
+
+        self._idle_prebuild_job = self.after(70, _step)
+
+    def build(self, scroll_frac=0.0):
+        """Double-buffered responsive shell: zero black-flash swap, lazy tabs & smooth animations."""
+        self._cancel_build_jobs()
+        old_shell = getattr(self, "_shell", None)
+        if old_shell is not None and not old_shell.winfo_exists():
+            old_shell = None
 
         self.fonts.scale = self._compute_ui_scale()
         self.style()
         self._init_vars()
         self._nav_buttons = {}
         self._tab_frames = {}
-        self.columnconfigure(1, weight=1)
-        self.rowconfigure(0, weight=1)
+
+        new_shell = tk.Frame(self, bg=BG)
+        new_shell.place(x=0, y=0, relwidth=1, relheight=1)
+        if old_shell is not None:
+            new_shell.lower(old_shell)
+            old_shell.lift()
+        new_shell.columnconfigure(1, weight=1)
+        new_shell.rowconfigure(0, weight=1)
 
         s_ui = max(0.85, min(1.42, self.fonts.scale))
         sb_w = round(252 * s_ui)
 
         # ---- Left Sidebar Navigation Rail ----
-        sidebar = tk.Frame(self, bg=SIDEBAR_BG, width=sb_w)
+        sidebar = tk.Frame(new_shell, bg=SIDEBAR_BG, width=sb_w)
         sidebar.grid(row=0, column=0, rowspan=2, sticky="ns")
         sidebar.grid_propagate(False)
-        tk.Frame(self, bg=BORDER, width=1).grid(row=0, column=0, rowspan=2, sticky="nse")
+        tk.Frame(new_shell, bg=BORDER, width=1).grid(row=0, column=0, rowspan=2, sticky="nse")
 
         brand = tk.Frame(sidebar, bg=SIDEBAR_BG)
         brand.pack(fill="x", padx=18, pady=(18, 12))
@@ -5642,7 +5827,7 @@ class Launcher(tk.Tk):
         for tab_id, icon_kind, label_text in nav_items:
             item_lbl = tk.Label(nav_box, bg=SIDEBAR_BG, bd=0, highlightthickness=0, cursor="hand2")
             item_lbl.pack(fill="x", pady=3)
-            self._nav_buttons[tab_id] = (item_lbl, icon_kind, label_text, {"hover": False})
+            self._nav_buttons[tab_id] = (item_lbl, icon_kind, label_text, {"hover": False, "hover_t": 0.0, "job": None})
             item_lbl.bind("<Enter>", lambda _e, tid=tab_id: self._set_nav_hover(tid, True))
             item_lbl.bind("<Leave>", lambda _e, tid=tab_id: self._set_nav_hover(tid, False))
             item_lbl.bind("<ButtonRelease-1>", lambda _e, tid=tab_id: self._switch_tab(tid))
@@ -5655,14 +5840,14 @@ class Launcher(tk.Tk):
         CrispLabel(side_bottom, self.fonts, text=self.t("ui_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
         ui_box = ttk.Combobox(side_bottom, textvariable=self.ui_language, values=list(self.ui_labels),
-                              state="readonly", width=22)
+                              state="readonly", width=20, font=self._sidebar_cmb_font)
         ui_box.pack(fill="x", pady=(0, 8))
         ui_box.bind("<<ComboboxSelected>>", lambda _: (ui_box.selection_clear(), self.change_language()))
 
         CrispLabel(side_bottom, self.fonts, text=self.t("system_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
         sys_box = ttk.Combobox(side_bottom, textvariable=self.system_language, values=list(self.system_labels),
-                               state="readonly", width=22)
+                               state="readonly", width=20, font=self._sidebar_cmb_font)
         sys_box.pack(fill="x", pady=(0, 8))
         sys_box.bind("<<ComboboxSelected>>", lambda _: (sys_box.selection_clear(), self.save()))
 
@@ -5672,7 +5857,7 @@ class Launcher(tk.Tk):
                    weight="regular", size=11).pack(anchor="w")
 
         # ---- Main Panel: Persistent Game Artwork Backdrop + Scrollable Content ----
-        main_wrap = tk.Frame(self, bg=BG)
+        main_wrap = tk.Frame(new_shell, bg=BG)
         main_wrap.grid(row=0, column=1, sticky="nsew")
         main_wrap.rowconfigure(1, weight=1)
         main_wrap.columnconfigure(0, weight=1)
@@ -5713,45 +5898,28 @@ class Launcher(tk.Tk):
                         self.after_cancel(self._hero_resize_job)
                     except tk.TclError:
                         pass
-                self._hero_resize_job = self.after(80, self._update_hero_art)
+                self._hero_resize_job = self.after(70, self._update_hero_art)
 
         self.page_host.bind("<Configure>", _sync_scroll)
         self.content_canvas.bind("<Configure>", _on_canvas_cfg)
         main_wrap.bind("<Configure>", _on_wrap_cfg)
 
-        def _on_wheel(event):
-            if not self.content_canvas.winfo_exists():
-                return
-            w = self.winfo_containing(event.x_root, event.y_root)
-            if w is not None and w.winfo_toplevel() is not self:
-                return
-            if getattr(event, "num", None) == 4:
-                delta = -2
-            elif getattr(event, "num", None) == 5:
-                delta = 2
-            else:
-                delta = -1 if event.delta > 0 else 1
-            self.content_canvas.yview_scroll(delta, "units")
-
-        self.bind("<MouseWheel>", _on_wheel)
-        self.bind("<Button-4>", _on_wheel)
-        self.bind("<Button-5>", _on_wheel)
-
-        # Build the 7 modern tab frames once cleanly
-        self._tab_frames["overview"] = self._build_overview_tab()
-        self._tab_frames["graphics"] = self._build_graphics_tab()
-        self._tab_frames["lighting"] = self._build_lighting_tab()
-        self._tab_frames["options"] = self._build_options_tab()
-        self._tab_frames["optimizations"] = self._build_optimizations_tab()
-        self._tab_frames["controls"] = self._build_controls_tab()
-        self._tab_frames["files"] = self._build_files_tab()
+        self._tab_builders = {
+            "overview": self._build_overview_tab,
+            "graphics": self._build_graphics_tab,
+            "lighting": self._build_lighting_tab,
+            "options": self._build_options_tab,
+            "optimizations": self._build_optimizations_tab,
+            "controls": self._build_controls_tab,
+            "files": self._build_files_tab,
+        }
 
         # ---- Sticky Footer Bar ----
         foot_h = round(74 * min(1.38, s_ui))
-        footer = tk.Frame(self, bg=SIDEBAR_BG, height=foot_h)
+        footer = tk.Frame(new_shell, bg=SIDEBAR_BG, height=foot_h)
         footer.grid(row=1, column=1, sticky="ew")
         footer.grid_propagate(False)
-        tk.Frame(self, bg=BORDER, height=1).grid(row=1, column=1, sticky="new")
+        tk.Frame(new_shell, bg=BORDER, height=1).grid(row=1, column=1, sticky="new")
 
         footer_left = tk.Frame(footer, bg=SIDEBAR_BG)
         footer_left.pack(side="left", fill="y", padx=24, pady=10)
@@ -5785,27 +5953,68 @@ class Launcher(tk.Tk):
         )
         self.play_button.pack(side="left")
 
+        target_tab = self.active_tab if self.active_tab in self._tab_builders else "overview"
         self.ready_message = self.check_install()
         self.sync_update_button()
+        self._switch_tab(target_tab, animate=False)
         self._update_live_summaries()
-        self._switch_tab(self.active_tab if self.active_tab in self._tab_frames else "overview")
         self.show_state(self.process is not None and self.process.poll() is None)
+
+        self.update_idletasks()
+        if scroll_frac > 0.0 and self.content_canvas.winfo_exists():
+            try:
+                self.content_canvas.yview_moveto(scroll_frac)
+            except tk.TclError:
+                pass
+        new_shell.lift()
+        self._shell = new_shell
+        if old_shell is not None and old_shell.winfo_exists():
+            old_shell.destroy()
+        self._schedule_tab_prewarm()
 
     def _set_nav_hover(self, tab_id, hovering):
         entry = self._nav_buttons.get(tab_id)
-        if entry:
-            entry[3]["hover"] = hovering
+        if not entry:
+            return
+        state = entry[3]
+        state["hover"] = hovering
+        if not self.fonts.pil:
             self._render_nav_button(tab_id)
+            return
+        if state.get("job") is not None:
+            return
+
+        def _step():
+            state["job"] = None
+            lbl = entry[0]
+            if not lbl.winfo_exists():
+                return
+            target = 1.0 if state["hover"] else 0.0
+            diff = target - state["hover_t"]
+            if abs(diff) <= 0.14:
+                state["hover_t"] = target
+                self._render_nav_button(tab_id)
+                return
+            state["hover_t"] += (0.28 if diff > 0 else -0.28)
+            state["hover_t"] = max(0.0, min(1.0, state["hover_t"]))
+            self._render_nav_button(tab_id)
+            state["job"] = lbl.after(16, _step)
+
+        state["job"] = entry[0].after(16, _step)
 
     def _render_nav_button(self, tab_id):
         lbl, icon_kind, label_text, state = self._nav_buttons[tab_id]
+        if not lbl.winfo_exists():
+            return
         active = tab_id == self.active_tab
         hover = state["hover"]
         s_ui = max(0.85, min(1.42, self.fonts.scale))
         if self.fonts.pil:
             nav_w = round(226 * s_ui)
             nav_h = round(42 * min(1.36, s_ui))
-            img = self.fonts.sidebar_item_photo(nav_w, nav_h, icon_kind, label_text, active, hover, SIDEBAR_BG)
+            img = self.fonts.sidebar_item_photo(
+                nav_w, nav_h, icon_kind, label_text, active, hover, SIDEBAR_BG, hover_t=state.get("hover_t", 0.0)
+            )
             lbl._nav_img = img
             lbl.configure(image=img, text="")
         else:
@@ -5816,17 +6025,48 @@ class Launcher(tk.Tk):
                 font=self.fonts.tk_font(10, "semibold" if active else "regular"),
             )
 
-    def _switch_tab(self, tab_id):
+    def _switch_tab(self, tab_id, animate=True):
+        prev_tab = getattr(self, "active_tab", None)
         self.active_tab = tab_id
+        incoming = self._ensure_tab(tab_id)
+        if self._tab_anim_job is not None:
+            try:
+                self.after_cancel(self._tab_anim_job)
+            except tk.TclError:
+                pass
+            self._tab_anim_job = None
+
+        if incoming is not None:
+            start_top = 38 if (animate and prev_tab != tab_id) else 22
+            incoming.grid(row=0, column=0, sticky="nsew", padx=26, pady=(start_top, 22))
+            incoming.lift()
         for tid, frame in self._tab_frames.items():
-            if tid == tab_id:
-                frame.grid(row=0, column=0, sticky="nsew", padx=26, pady=22)
-            else:
+            if tid != tab_id:
                 frame.grid_remove()
+        for tid in self._nav_buttons:
             self._render_nav_button(tid)
+
         self.content_canvas.update_idletasks()
         self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
         self.content_canvas.yview_moveto(0.0)
+
+        if animate and incoming is not None and prev_tab != tab_id:
+            step_idx = [0]
+            total_steps = 8
+
+            def _slide_step():
+                self._tab_anim_job = None
+                if not incoming.winfo_exists() or self.active_tab != tab_id:
+                    return
+                step_idx[0] += 1
+                p = min(1.0, step_idx[0] / total_steps)
+                eased = 1.0 - (1.0 - p) ** 3
+                top_pad = round(38 - 16 * eased)
+                incoming.grid_configure(pady=(top_pad, 22))
+                if step_idx[0] < total_steps:
+                    self._tab_anim_job = self.after(16, _slide_step)
+
+            self._tab_anim_job = self.after(16, _slide_step)
 
     def _make_card(self, parent, title, subtitle=None, col_span=1):
         card = tk.Frame(parent, bg=CARD_BG, highlightbackground=BORDER, highlightthickness=1)
@@ -5834,9 +6074,9 @@ class Launcher(tk.Tk):
         head.pack(fill="x", padx=18, pady=(14, 8))
         bar = tk.Frame(head, bg=ACCENT, width=3, height=16)
         bar.pack(side="left", padx=(0, 10), pady=2)
-        CrispLabel(head, self.fonts, text=title, bg=CARD_BG, fg=TEXT, weight="bold", size=14).pack(side="left")
+        CrispLabel(head, self.fonts, text=title, bg=CARD_BG, fg=TEXT, weight="bold", size=15).pack(side="left")
         if subtitle:
-            CrispLabel(card, self.fonts, text=subtitle, bg=CARD_BG, fg=MUTED, weight="regular", size=11, wrap=780).pack(
+            CrispLabel(card, self.fonts, text=subtitle, bg=CARD_BG, fg=MUTED, weight="regular", size=12, wrap=780).pack(
                 anchor="w", padx=18, pady=(0, 8)
             )
         body = tk.Frame(card, bg=CARD_BG)
@@ -5848,7 +6088,7 @@ class Launcher(tk.Tk):
         texts = INFO_TEXT.get(self.language, INFO_TEXT["en"])
         fork_texts = FORK_I18N.get(self.language, FORK_I18N["en"])
         text = fork_texts.get(key) or texts.get(key) or INFO_TEXT["en"].get(key) or FORK_I18N["en"].get(key)
-        icon = tk.Label(parent, text="ⓘ", bg=bg, fg=MUTED, font=self.fonts.tk_font(10), cursor="question_arrow")
+        icon = tk.Label(parent, text="ⓘ", bg=bg, fg=MUTED, font=self._sidebar_cmb_font or self.fonts.tk_font(11), cursor="question_arrow")
         if not text:
             return icon
         tip = {}
@@ -5876,14 +6116,19 @@ class Launcher(tk.Tk):
         icon.bind("<Leave>", hide)
         return icon
 
-    def _row_combo(self, body, row, text, variable, values, info_key=None, command=None, width=33):
+    def _row_combo(self, body, row, text, variable, values, info_key=None, command=None, width=30):
+        s_ui = max(0.85, min(1.55, self.fonts.scale))
+        pady_v = round(6 * min(1.45, s_ui))
         left = tk.Frame(body, bg=CARD_BG)
-        left.grid(row=row, column=0, sticky="w", pady=5)
-        CrispLabel(left, self.fonts, text=text, bg=CARD_BG, fg=TEXT, size=12, wrap=410).pack(side="left")
+        left.grid(row=row, column=0, sticky="w", pady=pady_v)
+        CrispLabel(left, self.fonts, text=text, bg=CARD_BG, fg=TEXT, size=14, wrap=440).pack(side="left")
         if info_key:
             self._info_widget(left, info_key, CARD_BG).pack(side="left", padx=(6, 0))
-        box = ttk.Combobox(body, textvariable=variable, values=values, state="readonly", width=width)
-        box.grid(row=row, column=1, sticky="e", pady=5, padx=(12, 0))
+        cmb_w = max(24, round(width * min(1.18, max(0.95, s_ui))))
+        body.columnconfigure(1, weight=0, minsize=round(290 * min(1.45, max(0.95, s_ui))))
+        box = ttk.Combobox(body, textvariable=variable, values=values, state="readonly",
+                           width=cmb_w, font=self._cmb_tk_font)
+        box.grid(row=row, column=1, sticky="ew", pady=pady_v, padx=(14, 0))
         box.bind("<<ComboboxSelected>>", lambda _: (box.selection_clear(), (command or self.save)()))
         return box
 
@@ -6655,18 +6900,35 @@ class Launcher(tk.Tk):
 
     def style(self):
         style = ttk.Style(self)
-        style.theme_use("clam")
-        cmb_font = self.fonts.tk_font(10)
-        self.option_add("*Font", cmb_font)
+        if not getattr(self, "_theme_ready", False):
+            style.theme_use("clam")
+            self._theme_ready = True
+        s_ui = max(0.85, min(1.65, self.fonts.scale))
+        cmb_px = self.fonts.scaled(15, cap=2.05)
+        side_px = self.fonts.scaled(13, cap=1.80)
+        fam = tk_ui_font_family()
+        if getattr(self, "_cmb_tk_font", None) is None:
+            self._cmb_tk_font = tkfont.Font(root=self, family=fam, size=-cmb_px)
+            self._sidebar_cmb_font = tkfont.Font(root=self, family=fam, size=-side_px)
+            self._lst_tk_font = tkfont.Font(root=self, family=fam, size=-cmb_px)
+        else:
+            self._cmb_tk_font.configure(family=fam, size=-cmb_px)
+            self._sidebar_cmb_font.configure(family=fam, size=-side_px)
+            self._lst_tk_font.configure(family=fam, size=-cmb_px)
+        self.option_add("*Font", self._cmb_tk_font)
+        pad_x = max(8, round(10 * min(1.45, s_ui)))
+        pad_y = max(5, round(7 * min(1.50, s_ui)))
+        arr_sz = max(12, round(15 * min(1.45, s_ui)))
         style.configure("TCombobox", fieldbackground=CARD_ALT, background=BORDER, foreground=TEXT,
                         arrowcolor=ACCENT, bordercolor=BORDER, lightcolor=CARD_ALT, darkcolor=CARD_ALT,
-                        selectbackground=CARD_ALT, selectforeground=TEXT, padding=5, font=cmb_font)
+                        selectbackground=CARD_ALT, selectforeground=TEXT, padding=(pad_x, pad_y),
+                        arrowsize=arr_sz, font=self._cmb_tk_font)
         style.map("TCombobox", fieldbackground=[("readonly", CARD_ALT)], foreground=[("readonly", TEXT)],
                   selectbackground=[("readonly", CARD_ALT)], selectforeground=[("readonly", TEXT)],
                   bordercolor=[("focus", ACCENT), ("hover", "#3b4760")])
         style.configure("TNotebook", background=BG, borderwidth=0)
         style.configure("TNotebook.Tab", background=CARD_BG, foreground=MUTED, padding=(14, 6),
-                        borderwidth=0, font=cmb_font)
+                        borderwidth=0, font=self._cmb_tk_font)
         style.map("TNotebook.Tab", background=[("selected", CARD_ALT)], foreground=[("selected", ACCENT)])
         style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=SIDEBAR_BG, arrowcolor=MUTED,
                         bordercolor=SIDEBAR_BG, relief="flat")
@@ -6675,7 +6937,7 @@ class Launcher(tk.Tk):
         style.map("Dark.Vertical.TScrollbar", background=[("active", ACCENT)])
         self.option_add("*TCombobox*Listbox.background", CARD_ALT)
         self.option_add("*TCombobox*Listbox.foreground", TEXT)
-        self.option_add("*TCombobox*Listbox.font", cmb_font)
+        self.option_add("*TCombobox*Listbox.font", self._lst_tk_font)
         self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
         self.option_add("*TCombobox*Listbox.selectForeground", BG)
 

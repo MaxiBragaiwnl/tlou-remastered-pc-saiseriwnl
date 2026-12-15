@@ -329,6 +329,68 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_smooth_widgets_and_responsive_quick_combos(self):
+        import tkinter as tk
+        from tkinter import ttk
+        self.assertEqual(self.launcher._blend_hex("#000000", "#ffffff", 0.0), "#000000")
+        self.assertEqual(self.launcher._blend_hex("#000000", "#ffffff", 1.0), "#ffffff")
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError as exc:
+            self.skipTest(f"no display: {exc}")
+        try:
+            eng1 = self.launcher.FontEngine(1.0)
+            eng2 = self.launcher.FontEngine(1.4)
+            if eng1.pil:
+                p1 = eng1.toggle_photo(True, pos=0.5)
+                p2 = eng2.toggle_photo(True, pos=0.5)
+                self.assertGreater(p2.width(), p1.width())
+                self.assertGreater(p2.height(), p1.height())
+            bar = self.launcher.ModernProgressBar(root, eng1)
+            bar.set_progress(0.8)
+            self.assertEqual(bar._target_fraction, 0.8)
+            root.update()
+        finally:
+            root.destroy()
+
+        # Verify double-buffered shell, lazy tabs, and scaled quick combos on Launcher
+        try:
+            app = self.launcher.Launcher(seconds=0)
+            app.withdraw()
+        except tk.TclError as exc:
+            self.skipTest(f"no display: {exc}")
+        try:
+            app.update()
+            base_sz = abs(int(app._cmb_tk_font.cget("size")))
+            ov = app._tab_frames["overview"]
+            q_body = ov.winfo_children()[-1].winfo_children()[-1]
+            combos_base = [w for w in q_body.winfo_children() if isinstance(w, ttk.Combobox)]
+            self.assertGreaterEqual(len(combos_base), 6)
+            base_w = combos_base[0].winfo_width()
+
+            # Simulate scale change rebuild (double-buffered swap)
+            app._last_root_size = (1920, 1040)
+            app.ui_font_scale_val = 140
+            old_shell = app._shell
+            app.build()
+            app.update()
+            self.assertFalse(old_shell.winfo_exists())
+            self.assertIsNotNone(app._shell)
+            self.assertTrue(app._shell.winfo_exists())
+            scaled_sz = abs(int(app._cmb_tk_font.cget("size")))
+            self.assertGreater(scaled_sz, base_sz)
+            q_body2 = app._tab_frames["overview"].winfo_children()[-1].winfo_children()[-1]
+            combos_scaled = [w for w in q_body2.winfo_children() if isinstance(w, ttk.Combobox)]
+            self.assertGreater(combos_scaled[0].winfo_width(), base_w)
+
+            # Smooth tab switch builds lazily and leaves active tab mapped
+            app._switch_tab("graphics")
+            app.update()
+            self.assertIn("graphics", app._tab_frames)
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
