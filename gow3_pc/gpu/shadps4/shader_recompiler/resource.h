@@ -154,7 +154,7 @@ struct BufferResource {
             buffer.base_address += info.ProgramBase();
         }
         if (!buffer.Valid() || IsGarbageEffectBuffer(info.pgm_hash, buffer)) {
-            if (info.offline_flatbuf) {
+            if (info.offline_synthetic) {
                 AmdGpu::Buffer fb{};
                 fb.base_address = 0x10000;
                 fb.stride = 16;
@@ -211,7 +211,7 @@ struct ImageResource {
             reserved_swizzle(image.dst_sel_x) || reserved_swizzle(image.dst_sel_y) ||
             reserved_swizzle(image.dst_sel_z) || reserved_swizzle(image.dst_sel_w)) {
             image = AmdGpu::Image::Null(is_depth);
-            if (info.offline_flatbuf && is_array) {
+            if (info.offline_synthetic && is_array) {
                 image.type = u64(AmdGpu::ImageType::Color2DArray);
             }
         } else if (is_depth) {

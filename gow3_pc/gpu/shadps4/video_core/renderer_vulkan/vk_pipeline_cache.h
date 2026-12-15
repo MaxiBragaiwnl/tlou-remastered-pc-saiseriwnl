@@ -205,7 +205,8 @@ public:
     /// VkPipelineCache / GPU driver disk cache with per-item progress callbacks.
     OfflineGcnStats CompileGcnCorpusOffline(
         std::span<const OfflineGcnEntry> entries, bool create_vk_module, bool create_vk_pipelines,
-        const std::function<void(u32 done, u32 total)>& progress = {});
+        const std::function<void(u32 done, u32 total)>& progress = {}, u32 threads = 0,
+        bool create_vk_graphics_pipelines = false);
 
     /// Initializes libgow3gpu's ElfInfo serial and CacheDir out-of-line for headless CLI tools.
     static void ConfigureHeadlessCache(const std::filesystem::path& cache_root,

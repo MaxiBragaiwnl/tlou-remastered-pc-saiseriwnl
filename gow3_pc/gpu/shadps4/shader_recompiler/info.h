@@ -175,6 +175,7 @@ struct Info : InfoPersistent {
     bool stores_tess_level_inner{};
     bool translation_failed{};
     bool offline_flatbuf{};
+    bool offline_synthetic{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
@@ -233,7 +234,7 @@ struct Info : InfoPersistent {
 
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
-        if (offline_flatbuf) {
+        if (offline_synthetic) {
             return T{};
         }
         T data;

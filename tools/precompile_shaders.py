@@ -11,6 +11,9 @@ binaries.pack) for low-seek HDD startup.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import gc
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -97,34 +100,87 @@ def extract_gcn_records(
     remaining_needed = set(needed_hashes) if needed_hashes else set()
     total_pkgs = len(ordered_pkgs)
 
-    for idx, pkg in enumerate(ordered_pkgs):
-        is_extra = pkg.name.lower() not in fast_names
-        if is_extra and not all_psarcs and not remaining_needed:
-            break
-        if progress_cb is not None:
-            progress_cb(idx, total_pkgs)
+    def _scan_pkg(pkg: Path, extra: bool, known_standalone: frozenset[str], need_set: set[int] | None):
+        pkg_unique: dict[tuple[int, int], tuple[int, int, bool, bytes]] = {}
+        pkg_standalone: list[tuple[str, list[tuple[tuple[int, int], tuple[int, int, bool, bytes]]]]] = []
+        local_seen = set(known_standalone)
         for entry_name, read_fn in psarc_entries(pkg):
             lower = entry_name.lower()
             if not lower.endswith(SHADER_ENTRY_EXTS):
                 continue
             is_standalone = not lower.endswith(".pak")
+            canon = canonical_shader_entry(lower) if is_standalone else ""
             if is_standalone:
-                canon = canonical_shader_entry(lower)
-                if canon in seen_standalone:
+                if canon in local_seen:
                     continue
-                seen_standalone.add(canon)
+                local_seen.add(canon)
             data = read_fn()
             recs, _ = iter_orb_shaders(data, pkg.name, entry_name)
+            file_items: list[tuple[tuple[int, int], tuple[int, int, bool, bytes]]] = []
             for rec in recs:
-                want = all_psarcs or (not is_extra and include_fast_all) or (rec.shader_hash in remaining_needed)
+                want = (
+                    all_psarcs
+                    or (not extra and include_fast_all)
+                    or (need_set is not None and rec.shader_hash in need_set)
+                )
                 if want:
                     key = (rec.shader_hash, rec.stage_id)
-                    if key not in unique:
-                        code = data[rec.code_offset : rec.code_offset + rec.code_length]
-                        unique[key] = (rec.shader_hash, rec.stage_id, rec.is_srt, code)
-                remaining_needed.discard(rec.shader_hash)
-            if is_extra and not all_psarcs and not remaining_needed:
+                    code = data[rec.code_offset : rec.code_offset + rec.code_length]
+                    item = (rec.shader_hash, rec.stage_id, rec.is_srt, code)
+                    if is_standalone:
+                        file_items.append((key, item))
+                    elif key not in pkg_unique:
+                        pkg_unique[key] = item
+                if need_set is not None:
+                    need_set.discard(rec.shader_hash)
+            if is_standalone and file_items:
+                pkg_standalone.append((canon, file_items))
+            if extra and not all_psarcs and need_set is not None and not need_set:
                 break
+        return pkg_unique, pkg_standalone
+
+    def _merge_pkg(res: tuple[dict, list] | None) -> None:
+        if not res:
+            return
+        pkg_u, pkg_st = res
+        for canon, file_items in pkg_st:
+            if canon not in seen_standalone:
+                seen_standalone.add(canon)
+                for key, item in file_items:
+                    unique.setdefault(key, item)
+        for key, item in pkg_u.items():
+            unique.setdefault(key, item)
+
+    done_pkgs = 0
+    for pkg in fast_pkgs:
+        if progress_cb is not None:
+            progress_cb(done_pkgs, total_pkgs)
+        _merge_pkg(_scan_pkg(pkg, False, frozenset(seen_standalone), remaining_needed))
+        done_pkgs += 1
+
+    if extra_pkgs and (all_psarcs or remaining_needed):
+        if all_psarcs and len(extra_pkgs) > 1:
+            scan_workers = min(len(extra_pkgs), max(1, min(8, (os.cpu_count() or 2) - 1)))
+            frozen_seen = frozenset(seen_standalone)
+            per_pkg_res: list[tuple[dict, list] | None] = [None] * len(extra_pkgs)
+            with ThreadPoolExecutor(max_workers=scan_workers) as pool:
+                futs = {pool.submit(_scan_pkg, pkg, True, frozen_seen, None): i for i, pkg in enumerate(extra_pkgs)}
+                for fut in as_completed(futs):
+                    per_pkg_res[futs[fut]] = fut.result()
+                    done_pkgs += 1
+                    if progress_cb is not None:
+                        progress_cb(min(done_pkgs, total_pkgs - 1), total_pkgs)
+            for res in per_pkg_res:
+                _merge_pkg(res)
+        else:
+            for pkg in extra_pkgs:
+                if not all_psarcs and not remaining_needed:
+                    break
+                if progress_cb is not None:
+                    progress_cb(done_pkgs, total_pkgs)
+                _merge_pkg(_scan_pkg(pkg, True, frozenset(seen_standalone), remaining_needed))
+                done_pkgs += 1
+
     if progress_cb is not None and total_pkgs > 0:
         progress_cb(total_pkgs, total_pkgs)
     return sorted(unique.values(), key=lambda x: (x[1], x[0]))
@@ -229,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
                 progress_cb=scan_cb,
             )
             written = write_gcn_batch(records, gcn_batch)
+            del records
+            gc.collect()
             print(f"Exported {written} unique GCN shader(s) to {gcn_batch}", flush=True)
         else:
             gcn_batch = None

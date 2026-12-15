@@ -1681,6 +1681,51 @@ void PipelineCache::ConfigureHeadlessCache(const std::filesystem::path& cache_ro
     Common::FS::SetUserPath(Common::FS::PathType::CacheDir, cache_root);
 }
 
+static u64 AvailableSystemMemoryMiB() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<u64>(st.ullAvailPhys >> 20);
+    }
+    return 0;
+#elif defined(__linux__)
+    std::ifstream mem("/proc/meminfo");
+    std::string key;
+    u64 kb = 0;
+    std::string unit;
+    while (mem >> key >> kb >> unit) {
+        if (key == "MemAvailable:") {
+            return kb >> 10;
+        }
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+static u32 OfflineWorkerCount(u32 requested_threads) {
+    if (const char* env = std::getenv("GOW3_PRECOMPILE_THREADS"); env && *env) {
+        if (const int forced = std::atoi(env); forced > 0) {
+            return std::clamp<u32>(static_cast<u32>(forced), 1u, 16u);
+        }
+    }
+    if (requested_threads > 0) {
+        return std::clamp<u32>(requested_threads, 1u, 16u);
+    }
+    const u32 cores = std::max(1u, std::thread::hardware_concurrency());
+    // Scale up cleanly on higher-core CPUs while leaving 1-2 threads for the desktop/OS.
+    u32 by_cpu = cores <= 2 ? 1u : (cores <= 4 ? cores - 1u : cores - 2u);
+    by_cpu = std::clamp<u32>(by_cpu, 1u, 12u);
+    const u64 avail_mb = AvailableSystemMemoryMiB();
+    if (avail_mb > 0) {
+        const u32 by_ram = std::max<u32>(1u, static_cast<u32>(avail_mb / 640u));
+        by_cpu = std::min(by_cpu, by_ram);
+    }
+    return std::max(1u, by_cpu);
+}
+
 PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWarmOptions& opt) {
     OfflineWarmStats stats{};
     auto& db = Storage::DataBase::Instance();
@@ -1706,7 +1751,8 @@ PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWar
         if (opt.retranslate_progress && total_metas > 0) {
             opt.retranslate_progress(0, total_metas);
         }
-        Shader::Pools offline_pools;
+        auto offline_pools = std::make_unique<Shader::Pools>();
+        u32 pool_iters = 0;
         for (const auto& name : meta_names) {
             ++stats.metas_scanned;
             if (opt.retranslate_progress) {
@@ -1790,9 +1836,13 @@ PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWar
             Shader::RuntimeInfo rt = raw_spec.runtime_info;
             Shader::Backend::Bindings binding = raw_spec.start;
             Shader::Backend::Bindings start_binding = raw_spec.start;
-            offline_pools.ReleaseContents();
+            if ((++pool_iters & 127u) == 0) {
+                offline_pools = std::make_unique<Shader::Pools>();
+            } else {
+                offline_pools->ReleaseContents();
+            }
             const auto ir =
-                Shader::TranslateProgram(gcn_code, offline_pools, work_info, rt, profile);
+                Shader::TranslateProgram(gcn_code, *offline_pools, work_info, rt, profile);
             if (work_info.translation_failed ||
                 (has_tail || !raw_spec.buffers.empty() || !raw_spec.images.empty()) &&
                     (work_info.buffers.size() != raw_info.buffers.size() ||
@@ -1827,10 +1877,9 @@ PipelineCache::OfflineWarmStats PipelineCache::WarmCacheOffline(const OfflineWar
     }
 
     if (opt.warm_pipelines) {
-        const u32 default_threads =
-            std::clamp(std::max(1u, std::thread::hardware_concurrency()), 1u, 6u);
+        const u32 default_threads = OfflineWorkerCount(opt.threads);
         u32 loaded = 0, total = 0;
-        WarmUpImpl(opt.progress, opt.threads ? opt.threads : default_threads, &loaded, &total);
+        WarmUpImpl(opt.progress, default_threads, &loaded, &total);
         stats.pipelines_warmed = loaded;
         stats.pipelines_total = total;
         SyncDriverPipelineCache();
@@ -2491,7 +2540,8 @@ bool OfflineContainsFetchJump(std::span<const u32> code) {
 
 PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
     std::span<const OfflineGcnEntry> entries, bool create_vk_module, bool create_vk_pipelines,
-    const std::function<void(u32 done, u32 total)>& progress) {
+    const std::function<void(u32 done, u32 total)>& progress, u32 threads,
+    bool create_vk_graphics_pipelines) {
     OfflineGcnStats stats{};
     stats.total = entries.size();
     const u32 total_u32 = static_cast<u32>(entries.size());
@@ -2503,10 +2553,13 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
     const u32 max_push_descriptors = instance.MaxPushDescriptors();
     const vk::PipelineCache compute_cache = StoredPipelineCache();
     const vk::PipelineCache graphics_cache = pipeline_cache ? *pipeline_cache : compute_cache;
+    // Keep per-worker ephemeral graphics pipeline caches flushed when they aren't stored on disk
+    // so compiling ~49k corpus shaders stays O(1) in Mesa/driver memory instead of ballooning GEM.
+    const bool ephemeral_gfx_cache = !pipeline_cache || (*pipeline_cache != compute_cache);
 
     vk::UniqueShaderModule dummy_vert;
     vk::UniqueShaderModule dummy_frag;
-    if (create_vk_pipelines && device) {
+    if (create_vk_pipelines && create_vk_graphics_pipelines && device) {
         vk::ShaderModuleCreateInfo vci{
             .codeSize = sizeof(FS_TRI_VERT),
             .pCode = FS_TRI_VERT,
@@ -2525,14 +2578,7 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
 
     u32 worker_count = 1;
     if (entries.size() > 1) {
-        const u32 cores = std::max(1u, std::thread::hardware_concurrency());
-        worker_count = std::clamp(cores > 2 ? cores - 2 : cores, 1u, 6u);
-        if (const char* env = std::getenv("GOW3_PRECOMPILE_THREADS"); env && *env) {
-            if (const int forced = std::atoi(env); forced > 0) {
-                worker_count = std::clamp<u32>(static_cast<u32>(forced), 1u, 16u);
-            }
-        }
-        worker_count = std::min<u32>(worker_count, total_u32);
+        worker_count = std::min<u32>(OfflineWorkerCount(threads), total_u32);
     }
 
     std::atomic<std::size_t> next_idx{0};
@@ -2558,7 +2604,26 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
             ~AssertThrowGuard() { ::gow3_assert_throws = prev; }
         } assert_guard;
 
-        Shader::Pools offline_pools;
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+        auto offline_pools = std::make_unique<Shader::Pools>();
+        u32 pool_iters = 0;
+        vk::UniquePipelineCache local_gfx_cache;
+        u32 gfx_pipe_iters = 0;
+        auto acquire_gfx_cache = [&]() -> vk::PipelineCache {
+            if (!ephemeral_gfx_cache || !device) {
+                return graphics_cache;
+            }
+            if (!local_gfx_cache || gfx_pipe_iters >= 250) {
+                local_gfx_cache.reset();
+                if (auto [c_res, c_val] = device.createPipelineCacheUnique({});
+                    c_res == vk::Result::eSuccess) {
+                    local_gfx_cache = std::move(c_val);
+                }
+                gfx_pipe_iters = 0;
+            }
+            ++gfx_pipe_iters;
+            return local_gfx_cache ? *local_gfx_cache : graphics_cache;
+        };
         while (true) {
             const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
             if (idx >= entries.size()) {
@@ -2576,6 +2641,9 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
                 boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
                 u8 mrt_mask = 0;
                 bool ok = false;
+                const bool build_vk_pipeline =
+                    create_vk_pipelines &&
+                    (entry.hw_stage == Shader::HwStage::Compute || create_vk_graphics_pipelines);
                 try {
                     std::array<u32, Shader::ShaderParams::NumShaderUserData> zero_ud{};
                     Shader::ShaderParams params{
@@ -2585,6 +2653,7 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
                     };
                     Shader::Info info{entry.hw_stage, entry.sw_stage, params};
                     info.offline_flatbuf = true;
+                    info.offline_synthetic = true;
                     info.flattened_ud_buf.resize(256, 0);
 
                     Shader::RuntimeInfo rt{};
@@ -2608,14 +2677,18 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
                         }
                     }
 
-                    offline_pools.ReleaseContents();
+                    if ((++pool_iters & 127u) == 0) {
+                        offline_pools = std::make_unique<Shader::Pools>();
+                    } else {
+                        offline_pools->ReleaseContents();
+                    }
                     const auto ir =
-                        Shader::TranslateProgram(entry.code, offline_pools, info, rt, profile);
+                        Shader::TranslateProgram(entry.code, *offline_pools, info, rt, profile);
                     if (!info.translation_failed) {
                         Shader::Backend::Bindings binding{};
                         out_spv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt, ir, binding);
                         ok = out_spv.size() >= 5 && out_spv[0] == 0x07230203u;
-                        if (ok && create_vk_pipelines) {
+                        if (ok && build_vk_pipeline) {
                             mrt_mask = info.mrt_mask;
                             const vk::ShaderStageFlags stage_flag =
                                 entry.hw_stage == Shader::HwStage::Compute
@@ -2678,7 +2751,7 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
                         auto [res, mod] = device.createShaderModuleUnique(ci);
                         if (res == vk::Result::eSuccess && mod) {
                             vk_modules_ok.fetch_add(1, std::memory_order_relaxed);
-                            if (create_vk_pipelines) {
+                            if (build_vk_pipeline) {
                                 const vk::ShaderStageFlags push_stage =
                                     entry.hw_stage == Shader::HwStage::Compute
                                         ? vk::ShaderStageFlagBits::eCompute
@@ -2807,7 +2880,7 @@ PipelineCache::OfflineGcnStats PipelineCache::CompileGcnCorpusOffline(
                                                 .layout = *p_layout,
                                             };
                                             auto [p_res, pipe] =
-                                                device.createGraphicsPipelineUnique(graphics_cache,
+                                                device.createGraphicsPipelineUnique(acquire_gfx_cache(),
                                                                                     gpci);
                                             if (p_res == vk::Result::eSuccess && pipe) {
                                                 vk_pipelines_ok.fetch_add(1,

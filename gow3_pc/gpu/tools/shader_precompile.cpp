@@ -159,6 +159,7 @@ void PrintUsage(const char* argv0) {
         "  --spirv-out <dir>       Write standalone compiled .spv modules to <dir>\n"
         "  --no-vk-module          Skip VkShaderModule validation in --compile-gcn\n"
         "  --no-vk-pipelines       Skip VkPipeline creation in --compile-gcn\n"
+        "  --vk-dummy-graphics     Also stress-test graphics shaders paired with dummy stages\n"
         "  --warm-cache            Build VkPipelineCache/pipeline-binaries & pack sequential BlobPacks\n"
         "  --migrate-profile       Preserve and re-translate cached metas for current GPU profile\n"
         "  --retranslate-stale     Re-translate stale cached shaders even on matching GPU profile\n"
@@ -191,6 +192,7 @@ int main(int argc, char** argv) {
     bool do_compile_gcn = false;
     bool create_vk_module = true;
     bool create_vk_pipelines = true;
+    bool create_vk_graphics_pipelines = false;
     bool do_warm_cache = false;
     bool migrate_profile = false;
     bool retranslate_stale = false;
@@ -227,6 +229,8 @@ int main(int argc, char** argv) {
             create_vk_module = false;
         } else if (arg == "--no-vk-pipelines") {
             create_vk_pipelines = false;
+        } else if (arg == "--vk-dummy-graphics") {
+            create_vk_graphics_pipelines = true;
         } else if (arg == "--warm-cache") {
             do_warm_cache = true;
         } else if (arg == "--migrate-profile") {
@@ -322,7 +326,8 @@ int main(int argc, char** argv) {
         }
         compile_stats = pipeline_cache.CompileGcnCorpusOffline(
             offline_entries, create_vk_module, create_vk_pipelines && create_vk_module,
-            [&](u32 done, u32 total) { EmitProgress(stream_progress, "gcn", done, total); });
+            [&](u32 done, u32 total) { EmitProgress(stream_progress, "gcn", done, total); },
+            threads, create_vk_graphics_pipelines);
         std::printf(
             "Standalone GCN compile: total=%zu compiled=%zu (%.2f MiB SPIR-V), "
             "vk_modules_ok=%zu, vk_modules_failed=%zu, vk_pipelines_ok=%zu, "

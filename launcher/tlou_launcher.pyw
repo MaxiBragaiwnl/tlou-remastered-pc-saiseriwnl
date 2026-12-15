@@ -3031,7 +3031,7 @@ CACHE_SERIAL = "CUSA00552"
 
 
 def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=None, progress=True):
-    """Build the command invoking tools/precompile_shaders.py to compile, warm, and pack the shader cache."""
+    """Build the command invoking tools/precompile_shaders.py to compile full-game shaders & warm cache."""
     cmd = [
         sys.executable,
         str(ROOT / "tools" / "precompile_shaders.py"),
@@ -3040,9 +3040,9 @@ def precompile_cache_cmd(cache_dir, game_dir=None, resolution=None, json_path=No
         "--serial",
         CACHE_SERIAL,
         "--compile-gcn",
+        "--all-psarcs",
         "--warm-cache",
         "--migrate-profile",
-        "--retranslate-stale",
     ]
     if progress:
         cmd.append("--progress")
@@ -3113,7 +3113,7 @@ def run_precompile_cache(cache_dir, game_dir=None, resolution=None, progress_cb=
         data = json.loads(report.read_text(encoding="utf-8"))
         gcn = data.get("gcn", {})
         warm = data.get("warm", {})
-        gcn_ok = int(gcn.get("vk_pipelines_ok", 0)) or int(gcn.get("compiled", 0))
+        gcn_ok = max(int(gcn.get("vk_pipelines_ok", 0)), int(gcn.get("vk_modules_ok", 0))) or int(gcn.get("compiled", 0))
         gcn_total = int(gcn.get("total", 0))
         warm_ok = int(warm.get("pipelines_warmed", 0))
         warm_total = int(warm.get("pipelines_total", 0))
@@ -4634,6 +4634,7 @@ class FontEngine:
         self._photos = {}
         self._art_cache = {}
         self._toggle_cache = {}
+        self._probe_draw = None
         try:
             self.has_tk_ttf = len(tkfont.families()) > 4
         except (tk.TclError, RuntimeError):
@@ -4644,6 +4645,7 @@ class FontEngine:
             self.ImageDraw = ImageDraw
             self.ImageFont = ImageFont
             self.ImageTk = ImageTk
+            self._probe_draw = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
             self._discover()
             self.pil = bool(self.paths)
         except ImportError:
@@ -4752,8 +4754,12 @@ class FontEngine:
         return lines or [""]
 
     def text_photo(self, text, weight="regular", size=13, fg=TEXT, bg=CARD_BG, wrap=0, align="left", pad_y=2):
+        key = ("txt", round(self.scale, 3), text, weight, size, fg, bg, wrap, align, pad_y)
+        cached = self._photos.get(key)
+        if cached is not None:
+            return cached
         fnt = self.font(weight, size)
-        probe = self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
+        probe = self._probe_draw or self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
         wrap_eff = round(wrap * max(1.0, min(1.65, self.scale))) if wrap > 0 else 0
         lines = self.wrap_lines(probe, text, fnt, wrap_eff)
         widths = [max(1, int(math.ceil(probe.textlength(line, font=fnt)))) for line in lines]
@@ -4769,14 +4775,22 @@ class FontEngine:
             x = 1 if align == "left" else ((w - lw) // 2 if align == "center" else max(1, w - lw - 1))
             draw.text((x, y), line, font=fnt, fill=fg_c)
             y += line_h
-        return self.ImageTk.PhotoImage(im)
+        photo = self.ImageTk.PhotoImage(im)
+        if len(self._photos) > 400:
+            self._photos.clear()
+        self._photos[key] = photo
+        return photo
 
     def pill_button_photo(self, width, height, text, bg_fill, fg_color, border_color=None,
                           radius=10, weight="semibold", size=13, outer_bg=BG):
+        key = ("btn", round(self.scale, 3), width, height, text, bg_fill, fg_color, border_color, radius, weight, size, outer_bg)
+        cached = self._photos.get(key)
+        if cached is not None:
+            return cached
         ss = 2
         s_btn = max(0.85, min(1.45, self.scale))
         fnt = self.font(weight, size * ss)
-        probe = self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
+        probe = self._probe_draw or self.ImageDraw.Draw(self.Image.new("RGBA", (4, 4)))
         tw = probe.textlength(text, font=fnt)
         bbox = probe.textbbox((0, 0), text or "Ag", font=fnt)
         th = bbox[3] - bbox[1]
@@ -4791,8 +4805,53 @@ class FontEngine:
         tx = (sw - tw) / 2
         ty = (sh - th) / 2 - bbox[1]
         draw.text((tx, ty), text, font=fnt, fill=self.rgba(fg_color))
-        out = im.resize((bw, bh), self.Image.LANCZOS)
-        return self.ImageTk.PhotoImage(out)
+        photo = self.ImageTk.PhotoImage(im.resize((bw, bh), self.Image.LANCZOS))
+        if len(self._photos) > 400:
+            self._photos.clear()
+        self._photos[key] = photo
+        return photo
+
+    def dropdown_photo(self, width, height, text, bg_fill, border_color, fg_color, arrow_color,
+                       radius=10, weight="regular", size=14, outer_bg=CARD_BG):
+        key = ("drp", round(self.scale, 3), width, height, text, bg_fill, border_color, fg_color, arrow_color, radius, weight, size, outer_bg)
+        cached = self._photos.get(key)
+        if cached is not None:
+            return cached
+        ss = 2
+        s_ui = max(0.85, min(1.50, self.scale))
+        fnt = self.font(weight, size * ss)
+        bw = max(90, int(width))
+        bh = max(28, int(height))
+        sw, sh = bw * ss, bh * ss
+        im = self.Image.new("RGBA", (sw, sh), self.rgba(outer_bg))
+        draw = self.ImageDraw.Draw(im)
+        rad = round(radius * ss * min(1.3, s_ui))
+        draw.rounded_rectangle((1, 1, sw - 2, sh - 2), radius=rad,
+                               fill=self.rgba(bg_fill), outline=self.rgba(border_color), width=ss)
+        pad_x = round(14 * ss * min(1.25, s_ui))
+        arrow_space = round(32 * ss * min(1.25, s_ui))
+        max_tw = max(40, sw - pad_x - arrow_space)
+        shown = "" if text is None else str(text)
+        if draw.textlength(shown, font=fnt) > max_tw:
+            while len(shown) > 1 and draw.textlength(shown + "…", font=fnt) > max_tw:
+                shown = shown[:-1]
+            shown += "…"
+        bbox = draw.textbbox((0, 0), shown or "Ag", font=fnt)
+        th = bbox[3] - bbox[1]
+        ty = (sh - th) / 2 - bbox[1]
+        draw.text((pad_x, ty), shown, font=fnt, fill=self.rgba(fg_color))
+        # Crisp downward chevron
+        cx = sw - round(17 * ss * min(1.2, s_ui))
+        cy = sh // 2 + ss
+        cw = round(5 * ss * min(1.25, s_ui))
+        ch = round(3.5 * ss * min(1.25, s_ui))
+        draw.line([(cx - cw, cy - ch), (cx, cy + ch), (cx + cw, cy - ch)],
+                  fill=self.rgba(arrow_color), width=max(2, round(1.8 * ss)), joint="curve")
+        photo = self.ImageTk.PhotoImage(im.resize((bw, bh), self.Image.LANCZOS))
+        if len(self._photos) > 400:
+            self._photos.clear()
+        self._photos[key] = photo
+        return photo
 
     def sidebar_item_photo(self, width, height, icon_kind, label, active, hover, outer_bg=SIDEBAR_BG, hover_t=None):
         scale = 2
@@ -4950,25 +5009,31 @@ class FontEngine:
         draw = self.ImageDraw.Draw(im)
         draw.line((0, height - 1, width, height - 1), fill=self.rgba(BORDER), width=1)
         s_ui = max(0.85, min(1.38, self.scale))
-        bh = round(22 * s_ui)
+        bh = round(25 * s_ui)
         b_pad = round(16 * s_ui)
         bf = self.font("semibold", 11)
         if hw_badge:
-            hw_w = int(draw.textlength(hw_badge, font=bf)) + 22
-            draw.rounded_rectangle((28, b_pad, 28 + hw_w, b_pad + bh), radius=10, fill=self.rgba("#141a26", 220),
+            pad_hw = round(26 * min(1.3, s_ui))
+            hw_w = int(draw.textlength(hw_badge, font=bf)) + pad_hw
+            draw.rounded_rectangle((28, b_pad, 28 + hw_w, b_pad + bh), radius=round(11 * s_ui), fill=self.rgba("#141a26", 220),
                                    outline=self.rgba("#323d52"), width=1)
             hb = draw.textbbox((0, 0), hw_badge, font=bf)
-            draw.text((28 + 11, b_pad + (bh - (hb[3] - hb[1])) / 2 - hb[1]), hw_badge,
+            draw.text((28 + pad_hw // 2, b_pad + (bh - (hb[3] - hb[1])) / 2 - hb[1]), hw_badge,
                       font=bf, fill=self.rgba(MUTED))
         if status_badge:
-            sb_w = int(draw.textlength(status_badge, font=bf)) + 26
-            sx0 = width - 24 - sb_w
-            draw.rounded_rectangle((sx0, b_pad, sx0 + sb_w, b_pad + bh), radius=11, fill=self.rgba("#111724", 230),
+            pad_l = round(26 * min(1.3, s_ui))
+            pad_r = round(14 * min(1.3, s_ui))
+            sb_w = int(draw.textlength(status_badge, font=bf)) + pad_l + pad_r
+            margin_r = round(24 * min(1.3, s_ui))
+            sx0 = max(320, width - margin_r - sb_w)
+            draw.rounded_rectangle((sx0, b_pad, sx0 + sb_w, b_pad + bh), radius=round(12 * s_ui), fill=self.rgba("#111724", 230),
                                    outline=self.rgba(status_color, 185), width=1)
             sbb = draw.textbbox((0, 0), status_badge, font=bf)
             dy = b_pad + bh // 2
-            draw.ellipse((sx0 + 10, dy - 4, sx0 + 18, dy + 4), fill=self.rgba(status_color))
-            draw.text((sx0 + 23, b_pad + (bh - (sbb[3] - sbb[1])) / 2 - sbb[1]), status_badge,
+            dr = max(4, round(4 * min(1.3, s_ui)))
+            dx = sx0 + round(12 * min(1.3, s_ui))
+            draw.ellipse((dx - dr, dy - dr, dx + dr, dy + dr), fill=self.rgba(status_color))
+            draw.text((sx0 + pad_l, b_pad + (bh - (sbb[3] - sbb[1])) / 2 - sbb[1]), status_badge,
                       font=bf, fill=self.rgba(TEXT))
         tf = self.font("bold", 28)
         y_title = round(46 * s_ui)
@@ -5393,6 +5458,252 @@ class ModernProgressBar(tk.Frame):
             rounded(c, 1, cy - r, 1 + max(2 * r, fill_w), cy + r, r, fill=self._color, outline="")
 
 
+class ModernDropdown(tk.Frame):
+    """Scaled dark dropdown selector & crisp sandwich popup menu matching ModernButton/Toggle."""
+
+    def __init__(self, parent, engine, variable, values, command=None, width=28, size=14,
+                 bg=CARD_ALT, outer_bg=CARD_BG, height=38):
+        super().__init__(parent, bg=outer_bg)
+        self.engine = engine
+        self.variable = variable
+        self.values = list(values)
+        self.command = command
+        self._size = size
+        self._bg = bg
+        self._outer_bg = outer_bg
+        s_ui = max(0.85, min(1.55, engine.scale if engine else 1.0))
+        self._min_w = round(max(130, width * 9.5) * min(1.38, max(0.95, s_ui)))
+        self._box_w = self._min_w
+        self._box_h = round(height * min(1.42, max(0.92, s_ui)))
+        self._hover = False
+        self._hover_t = 0.0
+        self._hover_job = None
+        self._popup = None
+        self._outside_bind = None
+
+        self._btn = tk.Label(self, bg=outer_bg, bd=0, highlightthickness=0, cursor="hand2")
+        self._btn.pack(fill="both", expand=True)
+        self._btn.bind("<Enter>", self._on_enter)
+        self._btn.bind("<Leave>", self._on_leave)
+        self._btn.bind("<ButtonRelease-1>", lambda _e: self._toggle_popup())
+        self.bind("<Configure>", self._on_cfg)
+        self._trace_id = self.variable.trace_add("write", lambda *_: self._draw())
+        self.bind("<Destroy>", self._cleanup, add="+")
+        self._draw()
+
+    def get(self):
+        return self.variable.get()
+
+    def _cleanup(self, event):
+        if event.widget is self:
+            self._close_popup()
+            if self._hover_job is not None:
+                try:
+                    self.after_cancel(self._hover_job)
+                except tk.TclError:
+                    pass
+                self._hover_job = None
+            if self._trace_id:
+                try:
+                    self.variable.trace_remove("write", self._trace_id)
+                except tk.TclError:
+                    pass
+                self._trace_id = None
+
+    def _on_cfg(self, event):
+        if event.width > 40 and abs(event.width - self._box_w) > 3:
+            self._box_w = max(self._min_w, event.width)
+            self._draw()
+
+    def _draw(self):
+        if not self.winfo_exists() or not self._btn.winfo_exists():
+            return
+        t = 1.0 if self._popup is not None else self._hover_t
+        bg = _blend_hex(self._bg, "#20293a", t)
+        border = _blend_hex(BORDER, ACCENT if self._popup is not None else "#475878", t)
+        arrow = _blend_hex(MUTED, ACCENT, t)
+        txt = self.variable.get()
+        if self.engine and self.engine.pil:
+            self._img = self.engine.dropdown_photo(
+                self._box_w, self._box_h, txt, bg, border, TEXT, arrow,
+                radius=10, weight="regular", size=self._size, outer_bg=self._outer_bg,
+            )
+            self._btn.configure(image=self._img, text="")
+        else:
+            sz = self.engine.scaled(max(9, self._size - 3), 1.65) if self.engine else max(9, self._size - 3)
+            self._btn.configure(
+                image="", text=f" {txt}   ▾", anchor="w", bg=bg, fg=TEXT,
+                font=ui_tk_font(sz), padx=10, pady=6,
+                highlightthickness=1, highlightbackground=border,
+            )
+
+    def _animate_hover(self):
+        self._hover_job = None
+        if not self.winfo_exists():
+            return
+        target = 1.0 if (self._hover or self._popup is not None) else 0.0
+        diff = target - self._hover_t
+        if abs(diff) <= 0.14:
+            self._hover_t = target
+            self._draw()
+            return
+        self._hover_t += (0.28 if diff > 0 else -0.28)
+        self._hover_t = max(0.0, min(1.0, self._hover_t))
+        self._draw()
+        self._hover_job = self.after(16, self._animate_hover)
+
+    def _on_enter(self, _):
+        self._hover = True
+        if self._hover_job is None:
+            self._hover_job = self.after(16, self._animate_hover)
+
+    def _on_leave(self, _):
+        self._hover = False
+        if self._hover_job is None:
+            self._hover_job = self.after(16, self._animate_hover)
+
+    def _close_popup(self):
+        pop = self._popup
+        self._popup = None
+        top = None
+        try:
+            top = self.winfo_toplevel()
+        except tk.TclError:
+            pass
+        if top is not None and self._outside_bind is not None:
+            try:
+                top.unbind("<Button-1>", self._outside_bind)
+            except tk.TclError:
+                pass
+        self._outside_bind = None
+        if pop is not None:
+            try:
+                pop.destroy()
+            except tk.TclError:
+                pass
+        if self.winfo_exists():
+            self._draw()
+
+    def _toggle_popup(self):
+        if self._popup is not None and self._popup.winfo_exists():
+            self._close_popup()
+            return
+        self._open_popup()
+
+    def _open_popup(self):
+        top = self.winfo_toplevel()
+        prev = getattr(top, "_active_dropdown", None)
+        if prev is not None and prev is not self:
+            prev._close_popup()
+        top._active_dropdown = self
+
+        s_ui = max(0.85, min(1.55, self.engine.scale if self.engine else 1.0))
+        pop_w = max(self._box_w, self.winfo_width() or self._box_w)
+        item_pad_y = max(5, round(7 * min(1.35, s_ui)))
+        row_h_est = round(max(30, (self._size + 14) * min(1.45, s_ui)))
+        max_h = min(self.winfo_screenheight() - 90, round(360 * min(1.35, s_ui)))
+        need_h = len(self.values) * row_h_est + 10
+        use_scroll = need_h > max_h
+        pop_h = max_h if use_scroll else max(row_h_est + 8, need_h)
+
+        pop = tk.Toplevel(self)
+        pop.wm_overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg=ACCENT)
+        self._popup = pop
+        self._draw()
+
+        outer = tk.Frame(pop, bg="#121722", padx=2, pady=4)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        if use_scroll:
+            canvas = tk.Canvas(outer, bg="#121722", bd=0, highlightthickness=0,
+                               width=max(40, pop_w - 18), height=pop_h - 10)
+            sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview,
+                               style="Dark.Vertical.TScrollbar")
+            canvas.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            host = tk.Frame(canvas, bg="#121722")
+            win_id = canvas.create_window((0, 0), window=host, anchor="nw")
+            host.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+            def _wheel(ev):
+                if not canvas.winfo_exists():
+                    return
+                d = -2 if getattr(ev, "num", None) == 4 else (2 if getattr(ev, "num", None) == 5 else (-1 if ev.delta > 0 else 1))
+                canvas.yview_scroll(d, "units")
+
+            for w in (pop, canvas, host):
+                w.bind("<MouseWheel>", _wheel)
+                w.bind("<Button-4>", _wheel)
+                w.bind("<Button-5>", _wheel)
+        else:
+            host = outer
+
+        cur_val = self.variable.get()
+        for val in self.values:
+            is_cur = (val == cur_val)
+            row_bg = "#1b2435" if is_cur else "#121722"
+            row = tk.Frame(host, bg=row_bg, cursor="hand2")
+            row.pack(fill="x", padx=4, pady=1)
+            prefix = "✓  " if is_cur else "    "
+            lbl = CrispLabel(
+                row, self.engine, text=f"{prefix}{val}", bg=row_bg,
+                fg=ACCENT if is_cur else TEXT,
+                weight="semibold" if is_cur else "regular",
+                size=self._size, wrap=max(140, round((pop_w - 28) / max(1.0, s_ui))),
+            )
+            lbl.pack(fill="x", anchor="w", padx=8, pady=item_pad_y)
+            lbl.configure(cursor="hand2")
+
+            def _enter(_e, r=row, l=lbl, c=is_cur):
+                r.configure(bg="#222d42")
+                l.set_text(l._opts["text"], fg=ACCENT if c else TEXT, bg="#222d42")
+
+            def _leave(_e, r=row, l=lbl, c=is_cur, orig=row_bg):
+                r.configure(bg=orig)
+                l.set_text(l._opts["text"], fg=ACCENT if c else TEXT, bg=orig)
+
+            def _pick(_e, chosen=val):
+                self._close_popup()
+                if self.variable.get() != chosen:
+                    self.variable.set(chosen)
+                if self.command is not None:
+                    self.command()
+
+            for w in (row, lbl):
+                w.bind("<Enter>", _enter)
+                w.bind("<Leave>", _leave)
+                w.bind("<ButtonRelease-1>", _pick)
+
+        pop.update_idletasks()
+        actual_h = min(pop_h, pop.winfo_reqheight())
+        rx = self.winfo_rootx()
+        ry = self.winfo_rooty() + (self.winfo_height() or self._box_h) + 3
+        sh = self.winfo_screenheight()
+        if ry + actual_h > sh - 24:
+            ry = max(12, self.winfo_rooty() - actual_h - 3)
+        sw = self.winfo_screenwidth()
+        rx = min(rx, max(12, sw - pop_w - 12))
+        pop.wm_geometry(f"{pop_w}x{actual_h}+{rx}+{ry}")
+        pop.bind("<Escape>", lambda _e: self._close_popup())
+
+        def _on_top_click(ev):
+            if self._popup is None or not self._popup.winfo_exists():
+                return
+            wx, wy = ev.x_root, ev.y_root
+            px0, py0 = self._popup.winfo_rootx(), self._popup.winfo_rooty()
+            px1, py1 = px0 + self._popup.winfo_width(), py0 + self._popup.winfo_height()
+            bx0, by0 = self.winfo_rootx(), self.winfo_rooty()
+            bx1, by1 = bx0 + self.winfo_width(), by0 + self.winfo_height()
+            if not ((px0 <= wx <= px1 and py0 <= wy <= py1) or (bx0 <= wx <= bx1 and by0 <= wy <= by1)):
+                self._close_popup()
+
+        self._outside_bind = top.bind("<Button-1>", _on_top_click, add="+")
+
+
 class Launcher(tk.Tk):
     WIDTH, HEIGHT = 1200, 824
 
@@ -5441,6 +5752,8 @@ class Launcher(tk.Tk):
         self._lst_tk_font = None
         self._tab_builders = {}
         self._last_root_size = (self.WIDTH, self.HEIGHT)
+        self._was_zoomed = False
+        self._install_cache = None
         self._update_prompted = False
         self._check_updates_busy = False
         self._precompile_busy = False
@@ -5472,8 +5785,19 @@ class Launcher(tk.Tk):
         self.refresh()
         self._bind_wheel_once()
         self.bind("<Configure>", self._on_root_configure)
+        self.bind("<Destroy>", self._on_root_destroy, add="+")
         self.after(3000, lambda: threading.Thread(target=updater.cleanup, args=(ROOT,), daemon=True).start())
         self.after(900, lambda: self.check_updates(prompt_user=bool(self.auto_update_check.get())))
+
+    def _on_root_destroy(self, event):
+        if event.widget is self:
+            self._cancel_build_jobs()
+            if getattr(self, "_scale_resize_job", None) is not None:
+                try:
+                    self.after_cancel(self._scale_resize_job)
+                except tk.TclError:
+                    pass
+                self._scale_resize_job = None
 
     def _bind_wheel_once(self):
         def _on_wheel(event):
@@ -5516,9 +5840,19 @@ class Launcher(tk.Tk):
         if event.widget is not self or not self.winfo_exists():
             return
         cur_sz = (event.width, event.height)
-        if cur_sz == getattr(self, "_last_root_size", None):
+        prev_sz = getattr(self, "_last_root_size", None)
+        if cur_sz == prev_sz:
             return
+        zoomed = False
+        try:
+            zoomed = self.state() == "zoomed" or bool(self.attributes("-zoomed"))
+        except (tk.TclError, AttributeError):
+            pass
+        jump = (zoomed != getattr(self, "_was_zoomed", False)) or (
+            prev_sz is not None and (abs(event.width - prev_sz[0]) >= 100 or abs(event.height - prev_sz[1]) >= 80)
+        )
         self._last_root_size = cur_sz
+        self._was_zoomed = zoomed
         target = self._compute_ui_scale(event.width, event.height)
         if abs(target - self.fonts.scale) >= 0.04:
             if self._scale_resize_job is not None:
@@ -5526,7 +5860,8 @@ class Launcher(tk.Tk):
                     self.after_cancel(self._scale_resize_job)
                 except tk.TclError:
                     pass
-            self._scale_resize_job = self.after(160, self._apply_responsive_scale)
+            delay = 15 if jump else 140
+            self._scale_resize_job = self.after(delay, self._apply_responsive_scale)
 
     def _apply_responsive_scale(self):
         self._scale_resize_job = None
@@ -5770,6 +6105,7 @@ class Launcher(tk.Tk):
         if old_shell is not None and not old_shell.winfo_exists():
             old_shell = None
 
+        self._install_cache = None
         self.fonts.scale = self._compute_ui_scale()
         self.style()
         self._init_vars()
@@ -5786,6 +6122,8 @@ class Launcher(tk.Tk):
 
         s_ui = max(0.85, min(1.42, self.fonts.scale))
         sb_w = round(252 * s_ui)
+        root_w = self.winfo_width() if self.winfo_width() > 100 else self.WIDTH
+        self._hero_w = max(620, root_w - sb_w - 1)
 
         # ---- Left Sidebar Navigation Rail ----
         sidebar = tk.Frame(new_shell, bg=SIDEBAR_BG, width=sb_w)
@@ -5839,17 +6177,15 @@ class Launcher(tk.Tk):
 
         CrispLabel(side_bottom, self.fonts, text=self.t("ui_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
-        ui_box = ttk.Combobox(side_bottom, textvariable=self.ui_language, values=list(self.ui_labels),
-                              state="readonly", width=20, font=self._sidebar_cmb_font)
+        ui_box = ModernDropdown(side_bottom, self.fonts, self.ui_language, list(self.ui_labels),
+                                command=self.change_language, width=18, size=12, bg=CARD_ALT, outer_bg=SIDEBAR_BG, height=34)
         ui_box.pack(fill="x", pady=(0, 8))
-        ui_box.bind("<<ComboboxSelected>>", lambda _: (ui_box.selection_clear(), self.change_language()))
 
         CrispLabel(side_bottom, self.fonts, text=self.t("system_language"), bg=SIDEBAR_BG, fg=MUTED,
                    weight="semibold", size=11).pack(anchor="w", pady=(0, 3))
-        sys_box = ttk.Combobox(side_bottom, textvariable=self.system_language, values=list(self.system_labels),
-                               state="readonly", width=20, font=self._sidebar_cmb_font)
+        sys_box = ModernDropdown(side_bottom, self.fonts, self.system_language, list(self.system_labels),
+                                 command=self.save, width=18, size=12, bg=CARD_ALT, outer_bg=SIDEBAR_BG, height=34)
         sys_box.pack(fill="x", pady=(0, 8))
-        sys_box.bind("<<ComboboxSelected>>", lambda _: (sys_box.selection_clear(), self.save()))
 
         ver_tup = updater.installed_version(ROOT)
         ver = f"v{updater.version_text(ver_tup)}" if ver_tup else "dev-source"
@@ -5862,7 +6198,7 @@ class Launcher(tk.Tk):
         main_wrap.rowconfigure(1, weight=1)
         main_wrap.columnconfigure(0, weight=1)
 
-        self.hero_label = tk.Label(main_wrap, bg=BG, bd=0, highlightthickness=0)
+        self.hero_label = tk.Label(main_wrap, bg=BG, bd=0, highlightthickness=0, anchor="nw")
         self.hero_label.grid(row=0, column=0, columnspan=2, sticky="ew")
         if not self.fonts.pil:
             self.hero_label.configure(
@@ -6046,7 +6382,8 @@ class Launcher(tk.Tk):
         for tid in self._nav_buttons:
             self._render_nav_button(tid)
 
-        self.content_canvas.update_idletasks()
+        if animate:
+            self.content_canvas.update_idletasks()
         self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
         self.content_canvas.yview_moveto(0.0)
 
@@ -6124,12 +6461,10 @@ class Launcher(tk.Tk):
         CrispLabel(left, self.fonts, text=text, bg=CARD_BG, fg=TEXT, size=14, wrap=440).pack(side="left")
         if info_key:
             self._info_widget(left, info_key, CARD_BG).pack(side="left", padx=(6, 0))
-        cmb_w = max(24, round(width * min(1.18, max(0.95, s_ui))))
         body.columnconfigure(1, weight=0, minsize=round(290 * min(1.45, max(0.95, s_ui))))
-        box = ttk.Combobox(body, textvariable=variable, values=values, state="readonly",
-                           width=cmb_w, font=self._cmb_tk_font)
+        box = ModernDropdown(body, self.fonts, variable, values, command=command or self.save,
+                             width=width, size=14, bg=CARD_ALT, outer_bg=CARD_BG, height=38)
         box.grid(row=row, column=1, sticky="ew", pady=pady_v, padx=(14, 0))
-        box.bind("<<ComboboxSelected>>", lambda _: (box.selection_clear(), (command or self.save)()))
         return box
 
     def _row_toggle(self, body, row, text, variable, info_key=None, command=None, wrap=460):
@@ -6174,15 +6509,25 @@ class Launcher(tk.Tk):
         SWITCHES.write_text(json.dumps(merged_sw, indent=2) + "\n", encoding="utf-8")
         self.auto_hw_configured = True
 
+    def _install_snapshot(self):
+        snap = getattr(self, "_install_cache", None)
+        if snap is not None:
+            return snap
+        game = game_folder(self.folders)
+        eboot_ok = eboot_path(game) is not None
+        upd_ok = game_has_update(self.folders) if eboot_ok else False
+        snap = (game, eboot_ok, upd_ok)
+        self._install_cache = snap
+        return snap
+
     def _update_hero_art(self):
         self._hero_resize_job = None
         if not (hasattr(self, "hero_label") and self.hero_label.winfo_exists() and self.fonts.pil):
             return
-        game = game_folder(self.folders)
+        game, eboot_ok, ok_upd = self._install_snapshot()
         if not any((find_ci(game, *Path(p).parts) or game / p).is_file() for p in ART):
             game = discover_game_folder(self.folders, require_eboot=False) or game
-        ok_install = not self.ready_message
-        ok_upd = game_has_update(self.folders)
+        ok_install = eboot_ok and not self.ready_message
         badge = self.t("game_ok_short") if (ok_install and ok_upd) else (
             self.t("game_warn_short") if ok_install else self.t("game_missing_short")
         )
@@ -6369,21 +6714,19 @@ class Launcher(tk.Tk):
             msg = self.t("precompile_empty_game") if "precompile_empty_game" in FORK_I18N.get(self.language, {}) else self.t("precompile_failed")
             self._apply_precompile_ui(msg, fg=ERROR, fraction=None, show_bar=False)
             return
-        if resolution is None and hasattr(self, "resolution") and hasattr(self, "resolution_labels"):
-            resolution = self.resolution_labels.get(self.resolution.get(), "1920x1080")
         self._precompile_busy = True
         self._apply_precompile_ui(self.t("precompile_working"), fg=ACCENT, fraction=0.02, bar_color=ACCENT, show_bar=True)
 
         def on_progress(phase, done, total):
             frac = (done / total) if total > 0 else 0.05
             if phase == "scan":
-                frac = min(0.15, frac * 0.15)
+                frac = min(0.30, frac * 0.30)
             elif phase == "gcn":
-                frac = 0.15 + frac * 0.65
+                frac = 0.30 + frac * 0.62
             elif phase == "retranslate":
-                frac = 0.80 + frac * 0.10
+                frac = 0.92 + frac * 0.04
             elif phase == "pipelines":
-                frac = 0.90 + frac * 0.10
+                frac = 0.92 + frac * 0.08
             msg = self._format_precompile_progress(phase, done, total)
             q.put(("progress", msg, frac))
 
@@ -6495,9 +6838,7 @@ class Launcher(tk.Tk):
         stats_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
         stats_row.columnconfigure((0, 1, 2, 3), weight=1, uniform="stat")
 
-        game = game_folder(self.folders)
-        eboot_ok = eboot_path(game) is not None
-        upd_ok = game_has_update(self.folders) if eboot_ok else False
+        game, eboot_ok, upd_ok = self._install_snapshot()
         game_val = self.t("game_ok_short") if upd_ok else (self.t("game_warn_short") if eboot_ok else self.t("game_missing_short"))
         game_col = OK if upd_ok else (ACCENT if eboot_ok else ERROR)
 

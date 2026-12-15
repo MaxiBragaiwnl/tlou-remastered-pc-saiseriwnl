@@ -171,14 +171,18 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             game = tmp_path / "game"
             game.mkdir()
             (game / "eboot.bin").write_bytes(b"ELF")
-            cmd = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=game, resolution="1280x720")
+            cmd = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=game)
             self.assertIn("--compile-gcn", cmd)
+            self.assertIn("--all-psarcs", cmd)
             self.assertIn("--warm-cache", cmd)
             self.assertIn("--migrate-profile", cmd)
-            self.assertIn("--retranslate-stale", cmd)
+            self.assertNotIn("--retranslate-stale", cmd)
+            self.assertNotIn("--resolution", cmd)
             self.assertIn("--progress", cmd)
-            self.assertIn("1280x720", cmd)
             self.assertIn(str(game), cmd)
+            with_res = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=game, resolution="1280x720")
+            self.assertIn("--resolution", with_res)
+            self.assertIn("1280x720", with_res)
             no_game = self.launcher.precompile_cache_cmd(tmp_path / "cache", game_dir=tmp_path / "missing")
             self.assertNotIn("--game", no_game)
             self.assertEqual(self.launcher._parse_precompile_progress("PROGRESS gcn 40 2304"), ("gcn", 40, 2304))
@@ -214,6 +218,23 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
         self.assertEqual(info["pipelines_total"], 2319)
         self.assertEqual(info["packed"], 12)
         self.assertAlmostEqual(info["secs"], 2.5)
+
+        def fake_modules_popen(cmd, **_kw):
+            json_out = Path(cmd[cmd.index("--json") + 1])
+            json_out.write_text(
+                '{"elapsed_s": 1.5, "gcn": {"total": 49263, "compiled": 48865, "vk_modules_ok": 48865, "vk_pipelines_ok": 50}, '
+                '"warm": {"pipelines_warmed": 10, "pipelines_total": 10, "shaders_packed": 5, "binaries_packed": 5}}',
+                encoding="utf-8",
+            )
+            return types.SimpleNamespace(stdout=iter(["PROGRESS gcn 49263 49263\n"]), wait=lambda: 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.object(self.launcher.subprocess, "Popen", side_effect=fake_modules_popen):
+                ok_m, info_m = self.launcher.run_precompile_cache(tmp_path / "cache")
+        self.assertTrue(ok_m)
+        self.assertEqual(info_m["pipelines"], 48875)
+        self.assertEqual(info_m["pipelines_total"], 49273)
 
     def test_game_env_applies_intel_defaults_and_respects_override(self):
         switches = {
@@ -331,7 +352,6 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
 
     def test_smooth_widgets_and_responsive_quick_combos(self):
         import tkinter as tk
-        from tkinter import ttk
         self.assertEqual(self.launcher._blend_hex("#000000", "#ffffff", 0.0), "#000000")
         self.assertEqual(self.launcher._blend_hex("#000000", "#ffffff", 1.0), "#ffffff")
         try:
@@ -354,7 +374,15 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
         finally:
             root.destroy()
 
-        # Verify double-buffered shell, lazy tabs, and scaled quick combos on Launcher
+        def _collect_dropdowns(widget):
+            found = []
+            if isinstance(widget, self.launcher.ModernDropdown):
+                found.append(widget)
+            for child in widget.winfo_children():
+                found.extend(_collect_dropdowns(child))
+            return found
+
+        # Verify double-buffered shell, ModernDropdown scaling & popup, and clipped-free hero badge
         try:
             app = self.launcher.Launcher(seconds=0)
             app.withdraw()
@@ -362,14 +390,13 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             self.skipTest(f"no display: {exc}")
         try:
             app.update()
-            base_sz = abs(int(app._cmb_tk_font.cget("size")))
-            ov = app._tab_frames["overview"]
-            q_body = ov.winfo_children()[-1].winfo_children()[-1]
-            combos_base = [w for w in q_body.winfo_children() if isinstance(w, ttk.Combobox)]
-            self.assertGreaterEqual(len(combos_base), 6)
-            base_w = combos_base[0].winfo_width()
+            base_scale = app.fonts.scale
+            dds_base = _collect_dropdowns(app._tab_frames["overview"])
+            self.assertGreaterEqual(len(dds_base), 6)
+            base_w = dds_base[0]._box_w
+            base_h = dds_base[0]._box_h
 
-            # Simulate scale change rebuild (double-buffered swap)
+            # Simulate maximize scale change rebuild (double-buffered swap)
             app._last_root_size = (1920, 1040)
             app.ui_font_scale_val = 140
             old_shell = app._shell
@@ -378,16 +405,33 @@ class IntelLinuxDefaultsTests(unittest.TestCase):
             self.assertFalse(old_shell.winfo_exists())
             self.assertIsNotNone(app._shell)
             self.assertTrue(app._shell.winfo_exists())
-            scaled_sz = abs(int(app._cmb_tk_font.cget("size")))
-            self.assertGreater(scaled_sz, base_sz)
-            q_body2 = app._tab_frames["overview"].winfo_children()[-1].winfo_children()[-1]
-            combos_scaled = [w for w in q_body2.winfo_children() if isinstance(w, ttk.Combobox)]
-            self.assertGreater(combos_scaled[0].winfo_width(), base_w)
+            self.assertGreater(app.fonts.scale, base_scale)
+            dds_scaled = _collect_dropdowns(app._tab_frames["overview"])
+            self.assertGreaterEqual(len(dds_scaled), 6)
+            self.assertGreater(dds_scaled[0]._box_w, base_w)
+            self.assertGreater(dds_scaled[0]._box_h, base_h)
 
-            # Smooth tab switch builds lazily and leaves active tab mapped
-            app._switch_tab("graphics")
+            # Verify hero banner fits cleanly inside main_wrap (no right-edge badge clipping)
+            shell_children = app._shell.winfo_children()
+            sb_w = shell_children[0].winfo_width()
+            self.assertLessEqual(app._hero_w, 1920 - sb_w)
+
+            # Verify ModernDropdown sandwich popup opens cleanly at scaled width and closes
+            dd = dds_scaled[0]
+            dd._open_popup()
             app.update()
-            self.assertIn("graphics", app._tab_frames)
+            self.assertIsNotNone(dd._popup)
+            self.assertTrue(dd._popup.winfo_exists())
+            self.assertGreaterEqual(dd._popup.winfo_width(), dd._box_w)
+            dd._close_popup()
+            self.assertIsNone(dd._popup)
+
+            # Verify all lazy tabs build and map cleanly with ModernDropdown & scaled fonts
+            for tab_id in ("graphics", "lighting", "options", "optimizations", "controls", "files"):
+                app._switch_tab(tab_id)
+                app.update()
+                self.assertIn(tab_id, app._tab_frames)
+                self.assertTrue(app._tab_frames[tab_id].winfo_exists())
         finally:
             app.destroy()
 
